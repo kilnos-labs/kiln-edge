@@ -1,0 +1,442 @@
+/* kiln-edge: the tuning page. Pick a slot, quick or full, then one test at
+   a time: the pictures, print it (after a confirm), pick the best one on a
+   drawing of the print, next. At the end the results are saved for the
+   filament. Plain browser JavaScript, no libraries, nothing from the
+   internet. GPLv3 like the rest of the plugin. */
+(function () {
+  'use strict';
+
+  var BASE = '/server/kiln_edge/';
+  var S = {state: null, slot: null, mode: null, tests: [], i: 0,
+           values: {}, done: [], layout: null, pickValue: null, savedKey: null,
+           zSaved: null};
+
+  function $(id) { return document.getElementById(id); }
+  function show(id, on) { $(id).classList.toggle('hidden', !on); }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return {'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c];
+    });
+  }
+
+  function api(path, body) {
+    var opt = body === undefined ? {} : {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(body)
+    };
+    return fetch(BASE + path, opt).then(function (r) {
+      return r.text().then(function (t) {
+        var j = null;
+        try { j = JSON.parse(t); } catch (e) { /* not JSON */ }
+        if (!r.ok) {
+          var m = j && j.error ? (j.error.message || j.error) : (t || r.statusText);
+          throw new Error(typeof m === 'string' ? m : JSON.stringify(m));
+        }
+        return j && j.result !== undefined ? j.result : j;
+      });
+    });
+  }
+  function say(text, level) {
+    var m = $('msg');
+    m.textContent = text || '';
+    m.className = 'msg ' + (level || '');
+  }
+
+  // ---------- units ----------
+  var UNIT = {temperature: ' °C', pressure_advance: '', flow: ' %',
+              retraction: ' mm', max_flow: ' mm³/s'};
+  var KEY = {temperature: 'temp', pressure_advance: 'pa', flow: 'flow',
+             retraction: 'retract', max_flow: 'max_flow'};
+  function fmt(test, v) {
+    if (v == null) return '–';
+    if (test === 'first_layer') return (v > 0 ? '+' : '') + Number(v).toFixed(3) + ' mm';
+    if (test === 'pressure_advance') return Number(v).toFixed(3);
+    if (test === 'flow') return Number(v).toFixed(1) + UNIT.flow;
+    return Number(v) + UNIT[test];
+  }
+  // the stored value for a picked one (flow: 102.5 % -> 1.025)
+  function toStore(test, v) { return test === 'flow' ? Math.round(v * 10) / 1000 : v; }
+  function fromStore(key, v) { return key === 'flow' ? v * 100 : v; }
+
+  function mm(v) { return v == null ? '–' : Number(v).toFixed(3) + ' mm'; }
+  function isPrinterTest(id) {
+    return S.state.tests.some(function (t) { return t.id === id && t.printer; });
+  }
+
+  // ---------- header ----------
+  function renderChips() {
+    var st = S.state, c = [];
+    c.push('<span class="chip">Nozzle ' + st.nozzle + ' mm</span>');
+    if (st.pressure_advance != null) {
+      c.push('<span class="chip">PA now ' + Number(st.pressure_advance).toFixed(3) + '</span>');
+    }
+    if (st.printing) c.push('<span class="chip warn">Printing</span>');
+    if (!st.api_ok) c.push('<span class="chip warn">Needs Kiln OS plugin API 1.14</span>');
+    if (st.webslicer) c.push('<span class="chip ok">Kiln Fire</span>');
+    $('chips').innerHTML = c.join('');
+    $('ver').textContent = st.version;
+  }
+
+  // ---------- 1: slots ----------
+  function renderSlots() {
+    var html = S.state.slots.map(function (s) {
+      var col = s.color ? '#' + s.color : 'transparent';
+      var name = [s.vendor, s.name].filter(Boolean).join(' ');
+      var saved = Object.keys(s.saved || {}).filter(function (k) {
+        return ['pa', 'flow', 'temp', 'retract', 'max_flow'].indexOf(k) >= 0;
+      });
+      var note = s.material ? (saved.length ?
+        (s.saved_exact ? 'Tuned: ' : 'Tuned for ' + esc(s.material) + ' in general: ') +
+          saved.map(function (k) { return k === 'pa' ? 'PA ' + s.saved.pa :
+            k === 'flow' ? 'flow ' + (s.saved.flow * 100).toFixed(1) + ' %' :
+            k === 'temp' ? s.saved.temp + ' °C' : k === 'retract' ? 'retract ' + s.saved.retract + ' mm' :
+            'max ' + s.saved.max_flow + ' mm³/s'; }).join(', ')
+        : 'Not tuned yet') : 'No material set';
+      return '<button class="slot' + (S.slot === s.n ? ' sel' : '') + '" data-slot="' + s.n + '"' +
+        (s.material ? '' : ' disabled') + '>' +
+        '<span class="swatch" style="background:' + esc(col) + '"></span>' +
+        '<span class="sl-n">Slot ' + s.n + (s.loaded ? ' · loaded' : '') + '</span>' +
+        '<b>' + esc(s.material || 'empty') + '</b>' +
+        (name ? '<span class="small">' + esc(name) + '</span>' : '') +
+        '<span class="small muted">' + note + '</span></button>';
+    }).join('');
+    $('slots').innerHTML = html;
+    Array.prototype.forEach.call($('slots').querySelectorAll('.slot'), function (b) {
+      b.onclick = function () { pickSlot(Number(b.dataset.slot)); };
+    });
+  }
+  function slotInfo() {
+    return S.state.slots.filter(function (s) { return s.n === S.slot; })[0];
+  }
+  function pickSlot(n) {
+    S.slot = n; S.mode = null; S.savedKey = null;
+    var s = slotInfo();
+    S.values = {};
+    Object.keys(s.saved || {}).forEach(function (k) {
+      if (['pa', 'flow', 'temp', 'retract', 'max_flow'].indexOf(k) >= 0) S.values[k] = s.saved[k];
+    });
+    renderSlots();
+    var fam = S.state.families[s.family];
+    $('family-note').innerHTML = '<b>' + esc(s.material) + '</b> tunes like ' + esc(fam.title) +
+      '.' + (fam.note ? ' ' + esc(fam.note) : '');
+    $('express-list').textContent = fam.express.map(title).join(', ');
+    $('full-list').textContent = S.state.tests.map(function (t) { return t.title; }).join(', ');
+    show('step-mode', true); show('step-test', false); show('step-save', false);
+    $('step-mode').scrollIntoView({behavior: 'smooth'});
+  }
+  function title(id) {
+    return S.state.tests.filter(function (t) { return t.id === id; })[0].title;
+  }
+
+  // ---------- the first layer card (the printer's Z offset) ----------
+  function renderZ() {
+    var z = S.state.zoffset || {}, last = z.last;
+    var txt = z.saved == null ? 'The printer\'s saved Z offset can\'t be read.' :
+      'Saved Z offset: <b>' + mm(z.saved) + '</b>' +
+      (z.source === 'unit.cfg' ? ' (the printer\'s starting value)' : '') + '.';
+    if (last) {
+      txt += ' Last set here ' + esc(String(last.updated || '').replace('T', ' ').replace('Z', ' UTC')) +
+        ': from ' + mm(last.before) + ' by ' + fmt('first_layer', last.delta) +
+        (last.tile ? ' (tile ' + last.tile + ')' : '') + '.';
+    }
+    $('z-now').innerHTML = txt;
+    var opts = S.state.slots.filter(function (s) { return s.material; }).map(function (s) {
+      return '<option value="' + s.n + '"' + (s.loaded ? ' selected' : '') + '>Slot ' + s.n + ': ' +
+        esc(s.material) + (s.loaded ? ' (loaded)' : '') + '</option>';
+    });
+    $('z-slot').innerHTML = opts.join('');
+    $('z-btn').disabled = !opts.length || z.saved == null;
+  }
+  function startZ() {
+    S.slot = Number($('z-slot').value); S.mode = 'single';
+    S.tests = ['first_layer']; S.i = 0; S.done = [];
+    renderSlots();
+    show('step-mode', false); show('step-save', false);
+    startTest();
+  }
+
+  // ---------- 2: mode ----------
+  function pickMode(mode) {
+    api('plan?slot=' + S.slot + '&mode=' + mode).then(function (p) {
+      S.mode = mode; S.tests = p.tests; S.i = 0; S.done = [];
+      show('step-save', false);
+      startTest();
+    }).catch(function (e) { say(e.message, 'error'); });
+  }
+
+  // ---------- 3: one test ----------
+  function startTest(centre) {
+    var t = S.tests[S.i];
+    S.layout = null; S.pickValue = null; S.centre = centre;
+    $('progress').innerHTML = S.tests.map(function (x, i) {
+      return '<span class="' + (i < S.i ? 'done' : i === S.i ? 'now' : '') + '">' +
+        (i + 1) + '. ' + esc(title(x)) + '</span>';
+    }).join('');
+    $('test-title').textContent = title(t) + (centre != null ? ' (finer pass)' : '');
+    var art = window.EdgeArt[t];
+    $('art-print').innerHTML = art.print();
+    $('art-look').innerHTML = art.look();
+    $('test-how').textContent = art.how;
+    $('test-info').textContent = '';
+    show('confirm', false); show('pick', false); show('fine-btn', false);
+    $('pick-manual').value = ''; $('chosen').textContent = '';
+    $('next-btn').disabled = true;
+    $('next-btn').textContent = t === 'first_layer' ?
+      (S.i + 1 < S.tests.length ? 'Save this Z offset, next' : 'Save this Z offset') :
+      'Use this, next';
+    show('step-test', true);
+    $('step-test').scrollIntoView({behavior: 'smooth'});
+  }
+
+  function testBody(start) {
+    var b = {slot: S.slot, test: S.tests[S.i], values: S.values, start: !!start};
+    if (S.centre != null) b.centre = S.centre;
+    return b;
+  }
+
+  function askPrint() {
+    // make the file first (nothing starts), then confirm with its details
+    api('test', testBody(false)).then(function (r) {
+      S.layout = r.layout;
+      var l = r.layout;
+      $('confirm-text').innerHTML = 'Print <code>' + esc(r.filename) + '</code> from slot ' + S.slot +
+        ': nozzle ' + l.temp + ' °C, bed ' + l.bed + ' °C. The printer heats, homes and purges as for ' +
+        'any print. Check the bed is clear and the slot has filament.';
+      show('confirm', true);
+      showPick();
+    }).catch(function (e) { say(e.message, 'error'); });
+  }
+  function doPrint() {
+    show('confirm', false);
+    api('test', testBody(true)).then(function (r) {
+      S.layout = r.layout;
+      say('Printing ' + r.filename + '. When it has finished and cooled, pick the best one below.', 'ok');
+    }).catch(function (e) { say(e.message, 'error'); });
+  }
+
+  // ---------- the picker: a drawing of the print ----------
+  function showPick() {
+    var t = S.tests[S.i], l = S.layout;
+    show('pick', true);
+    var help = {lines: 'Lines are numbered from the front (1 is nearest you); every fifth has a short mark on its left.',
+                tiles: 'Seen from above, front at the bottom: tile 1 is the front left one (a short line in front of it).',
+                bands: 'Bands are counted from the bottom (1 is on the bed).'};
+    $('pick-help').textContent = help[l.kind] + ' Tap the best one.';
+    $('pick-art').innerHTML = drawPick(l);
+    Array.prototype.forEach.call($('pick-art').querySelectorAll('[data-v]'), function (el) {
+      el.onclick = function () { choose(Number(el.dataset.v)); };
+    });
+    $('test-info').textContent = info(t, l);
+  }
+  function info(t, l) {
+    var n = l.items.length, a = l.items[0].value, b = l.items[n - 1].value;
+    var s = n + ' ' + (l.kind === 'tiles' ? 'tiles' : l.kind === 'lines' ? 'lines' : 'bands') +
+      ', ' + fmt(t, a) + ' to ' + fmt(t, b) + '.';
+    if (t === 'first_layer') {
+      var z = S.state.zoffset || {};
+      s = n + ' tiles, ' + fmt(t, a) + ' (furthest) to ' + fmt(t, b) + ' (closest) on top of the ' +
+        'saved Z offset' + (z.saved != null ? ' (' + mm(z.saved) + ')' : '') + '.';
+      if (l.note) s += ' ' + l.note;
+    }
+    if (t === 'max_flow' && l.items.some(function (x) { return x.capped; })) {
+      s += ' The top bands reach the printer\'s top speed: they show its limit, not the filament\'s.';
+    }
+    return s;
+  }
+  function drawPick(l) {
+    var t = S.tests[S.i], out = '', w = 320, h, i;
+    if (l.kind === 'lines') {
+      h = 24 + l.items.length * 16;
+      for (i = 0; i < l.items.length; i++) {
+        var it = l.items[i], y = h - 16 - i * 16;
+        out += '<g class="pk" data-v="' + it.value + '"><rect x="0" y="' + (y - 8) + '" width="' + w +
+          '" height="16" fill="transparent"/>' +
+          '<text x="4" y="' + (y + 4) + '" font-size="10">' + it.n + '</text>' +
+          ((it.n % 5 === 0) ? '<path d="M24,' + y + ' h8" class="tick"/>' : '') +
+          '<path d="M40,' + y + ' H260" class="ln"/>' +
+          '<text x="268" y="' + (y + 4) + '" font-size="10">' + fmt(t, it.value) + '</text></g>';
+      }
+    } else if (l.kind === 'tiles') {
+      var cols = l.cols, rows = Math.ceil(l.items.length / cols), sz = 86, gap = 14;
+      h = rows * (sz + gap) + 10;
+      for (i = 0; i < l.items.length; i++) {
+        var tl = l.items[i], r = Math.floor(i / cols), c = i % cols;
+        var x = 20 + c * (sz + gap), yy = h - (r + 1) * (sz + gap);
+        out += '<g class="pk" data-v="' + tl.value + '"><rect x="' + x + '" y="' + yy + '" width="' + sz +
+          '" height="' + sz + '" rx="4" class="tile"/>' +
+          '<text x="' + (x + sz / 2) + '" y="' + (yy + sz / 2) + '" font-size="15" text-anchor="middle" class="ontile">' + tl.n + '</text>' +
+          '<text x="' + (x + sz / 2) + '" y="' + (yy + sz / 2 + 18) + '" font-size="11" text-anchor="middle" class="ontile">' +
+          fmt(t, tl.value) + '</text></g>';
+      }
+      out += '<text x="20" y="' + (h - 1) + '" font-size="9" class="muted">front</text>';
+    } else {
+      var bh = 22;
+      h = 10 + l.items.length * bh + 12;
+      for (i = 0; i < l.items.length; i++) {
+        var bd = l.items[i], by = h - 12 - (i + 1) * bh;
+        out += '<g class="pk" data-v="' + bd.value + '"><rect x="60" y="' + by + '" width="60" height="' + (bh - 2) +
+          '" class="tile"/><rect x="160" y="' + by + '" width="60" height="' + (bh - 2) + '" class="tile"/>' +
+          '<text x="20" y="' + (by + 15) + '" font-size="11">' + bd.n + '</text>' +
+          '<text x="236" y="' + (by + 15) + '" font-size="11">' + fmt(t, bd.value) + '</text></g>';
+      }
+      out += '<rect x="50" y="' + (h - 12) + '" width="180" height="6" class="base"/>';
+    }
+    return '<svg class="pickart" viewBox="0 0 ' + w + ' ' + h + '">' + out + '</svg>';
+  }
+  function choose(v) {
+    var t = S.tests[S.i];
+    S.pickValue = v;
+    Array.prototype.forEach.call($('pick-art').querySelectorAll('[data-v]'), function (el) {
+      el.classList.toggle('sel', Number(el.dataset.v) === v);
+    });
+    $('chosen').textContent = 'Chosen: ' + fmt(t, v);
+    $('next-btn').disabled = false;
+    show('fine-btn', t === 'flow' && S.centre == null);
+  }
+
+  function saveZ() {
+    // the printer's, saved at once (filament results wait for the end)
+    var v = S.pickValue;
+    var tile = (S.layout && S.layout.items || []).filter(function (x) { return x.value === v; })[0];
+    $('next-btn').disabled = true;
+    return api('zoffset', {delta: v, tile: tile ? tile.n : null,
+                           layer_height: S.layout ? S.layout.layer_height : null}).then(function (r) {
+      S.zSaved = r;
+      say('Z offset saved: ' + mm(r.z) + ' (was ' + mm(r.before) + '). Every print starts with it.', 'ok');
+      return true;
+    }).catch(function (e) {
+      $('next-btn').disabled = false;
+      say(e.message, 'error');
+      return false;
+    });
+  }
+
+  function next() {
+    var t = S.tests[S.i];
+    if (t === 'first_layer' && S.pickValue != null) {
+      saveZ().then(function (ok) {
+        if (!ok) return;
+        if (S.done.indexOf(t) < 0) S.done.push(t);
+        S.pickValue = null;
+        advance(true);
+      });
+      return;
+    }
+    if (S.pickValue != null) {
+      S.values[KEY[t]] = toStore(t, S.pickValue);
+      if (S.done.indexOf(t) < 0) S.done.push(t);
+    }
+    advance(false);
+  }
+  function advance(keepMsg) {
+    S.i += 1;
+    if (!keepMsg) say('');
+    if (S.i < S.tests.length) startTest();
+    else finish();
+  }
+
+  // ---------- 4: results ----------
+  function finish() {
+    show('step-test', false);
+    if (S.mode === 'single') {
+      // the first layer on its own: saved already, nothing for a filament
+      $('z-card').scrollIntoView({behavior: 'smooth'});
+      return load();
+    }
+    var rows = S.state.tests.map(function (x) {
+      if (x.printer) {
+        return '<tr><td>' + esc(x.title) + '</td><td>' + (S.zSaved && S.done.indexOf(x.id) >= 0 ?
+          mm(S.zSaved.z) + ' <span class="new">saved</span>' : '<span class="muted">not changed</span>') +
+          '</td></tr>';
+      }
+      var k = KEY[x.id], v = S.values[k];
+      return '<tr><td>' + esc(x.title) + '</td><td>' + (v == null ? '<span class="muted">not tuned</span>' :
+        fmt(x.id, fromStore(k, v))) + (S.done.indexOf(x.id) >= 0 ? ' <span class="new">new</span>' : '') +
+        '</td></tr>';
+    }).join('');
+    $('results').innerHTML = rows;
+    show('webslicer-row', S.state.webslicer);
+    show('fire-link', false);
+    show('step-save', true);
+    $('step-save').scrollIntoView({behavior: 'smooth'});
+  }
+  function save() {
+    api('save', {slot: S.slot, values: S.values,
+                 tests: S.done.filter(function (t) { return !isPrinterTest(t); }),
+                 webslicer: S.state.webslicer && $('to-webslicer').checked}).then(function (r) {
+      S.savedKey = r.key;
+      say('Saved for this filament' + (r.also.length ? ' (also in ' + r.also.join(' and ') + ')' : '') + '.', 'ok');
+      if (S.state.webslicer) {
+        var a = $('fire-link');
+        a.href = location.protocol + '//' + location.hostname + ':8484/?model=edge-benchmark&slot=' +
+          S.slot + '&edge=' + encodeURIComponent(r.key);
+        show('fire-link', true);
+      }
+      return load();
+    }).catch(function (e) { say(e.message, 'error'); });
+  }
+  function orca() {
+    api('orca?slot=' + S.slot).then(function (r) {
+      var blob = new Blob([JSON.stringify(r.profile, null, 2)], {type: 'application/json'});
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = r.profile.name.replace(/[^A-Za-z0-9 ()+-]+/g, '') + '.json';
+      document.body.appendChild(a); a.click(); a.remove();
+      say('Import it in OrcaSlicer: File, Import, Import Configs. Save the results first if you haven\'t.', 'ok');
+    }).catch(function (e) { say(e.message, 'error'); });
+  }
+
+  // ---------- saved list ----------
+  function renderSaved(recs) {
+    var keys = Object.keys(recs || {}).sort();
+    if (!keys.length) { $('saved').innerHTML = '<p class="muted small">Nothing saved yet.</p>'; return; }
+    $('saved').innerHTML = keys.map(function (k) {
+      var r = recs[k], m = r.meta || {};
+      var noz = Object.keys(r.nozzles || {}).map(function (n) {
+        var v = r.nozzles[n];
+        return n + ' mm: ' + ['pa', 'flow', 'temp', 'retract', 'max_flow'].filter(function (x) {
+          return v[x] != null; }).map(function (x) {
+          return x === 'flow' ? 'flow ' + (v.flow * 100).toFixed(1) + ' %' : x + ' ' + v[x]; }).join(', ');
+      }).join('; ');
+      var name = [m.vendor, m.name].filter(Boolean).join(' ') || ('any ' + m.material);
+      return '<div class="saved"><div><b>' + esc(name) + '</b> <span class="muted small">' + esc(m.material) +
+        ' · ' + esc(k) + '</span><div class="small">' + esc(noz) + '</div></div>' +
+        '<button class="btn ghost small" data-forget="' + esc(k) + '">Forget</button></div>';
+    }).join('');
+    Array.prototype.forEach.call($('saved').querySelectorAll('[data-forget]'), function (b) {
+      b.onclick = function () {
+        if (b.dataset.armed) {
+          api('forget', {key: b.dataset.forget}).then(load).catch(function (e) { say(e.message, 'error'); });
+        } else {
+          b.dataset.armed = '1'; b.textContent = 'Tap again to forget';
+        }
+      };
+    });
+  }
+
+  function load() {
+    return Promise.all([api('state'), api('records')]).then(function (res) {
+      S.state = res[0];
+      renderChips(); renderSlots(); renderZ(); renderSaved(res[1].records);
+    }).catch(function (e) { say(e.message, 'error'); });
+  }
+
+  // ---------- wiring ----------
+  Array.prototype.forEach.call(document.querySelectorAll('.mode'), function (b) {
+    b.onclick = function () { pickMode(b.dataset.mode); };
+  });
+  $('print-btn').onclick = askPrint;
+  $('confirm-yes').onclick = doPrint;
+  $('confirm-no').onclick = function () { show('confirm', false); };
+  $('skip-btn').onclick = function () { S.pickValue = null; next(); };
+  $('next-btn').onclick = next;
+  $('fine-btn').onclick = function () { startTest(S.pickValue); };
+  $('pick-manual').oninput = function () {
+    var v = parseFloat($('pick-manual').value);
+    if (!isNaN(v)) choose(v);
+  };
+  $('save-btn').onclick = save;
+  $('z-btn').onclick = startZ;
+  $('orca-btn').onclick = orca;
+  load();
+})();

@@ -1,0 +1,333 @@
+# kiln-edge: Moonraker component. Serves the tuning page and its API, keeps
+# the results (database namespace kiln_edge), hands each slot's pressure
+# advance to Klipper (_KILN_EDGE_APPLY's pa1-pa4) and adds the Mainsail
+# menu entry.
+#
+# Kiln OS plugin (plugin API 1.14): Moonraker loads this component from the
+# plugin's moonraker/components while the plugin is enabled (the plugin's
+# moonraker.conf has the [kiln_edge] section). The logic is in the plugin's
+# python/kiln_edge_lib; this file is the glue.
+#
+# Page:  GET /server/kiln_edge/ui  (and /app.js, /style.css)
+# API (JSON; the same auth as the rest of Moonraker's API):
+#   GET  /server/kiln_edge/state          slots, saved values, families
+#   GET  /server/kiln_edge/plan?slot=&mode=express|full   the tests to run
+#   POST /server/kiln_edge/test           {slot, test, values?, centre?,
+#                                          range?, start?}: makes the test
+#                                          print, uploads it to gcodes/
+#                                          kiln-edge/, starts it with
+#                                          start: true (only when idle)
+#   POST /server/kiln_edge/save           {slot, values, tests,
+#                                          webslicer?: bool}: saves the
+#                                          results for the slot's filament
+#   GET  /server/kiln_edge/orca?slot=     the slot's OrcaSlicer filament
+#                                          profile (JSON to import)
+#   POST /server/kiln_edge/zoffset        {delta, tile?, layer_height?}:
+#                                          the first layer test's pick:
+#                                          the saved Z offset plus delta
+#                                          becomes the saved one (idle
+#                                          only, inside SET_GCODE_OFFSET's
+#                                          range); kept in kiln_edge_printer
+#   GET  /server/kiln_edge/records        every saved record
+#   POST /server/kiln_edge/forget         {key}: delete one record
+# Remote method kiln_edge_link (the KILN_EDGE macro): the page's link.
+# Events: when Klipper is ready and whenever a slot's filament or the
+# loaded slot changes, pa1-pa4 are brought up to date; a slot change that
+# didn't come through G-code (an auto-refill) gets the new slot's pressure
+# advance at once (the IFS_SWAP / IFS_LOAD wrappers in plugin.cfg cover
+# the rest).
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+from __future__ import annotations
+import asyncio
+import json
+import logging
+import os
+import sys
+from typing import TYPE_CHECKING, Any, Dict
+
+if TYPE_CHECKING:
+    from ..confighelper import ConfigHelper
+    from ..common import WebRequest
+
+PLUGIN_DIR = os.path.dirname(os.path.dirname(os.path.dirname(
+    os.path.abspath(__file__))))
+PLUGIN_NAME = "edge"
+_py = os.path.join(PLUGIN_DIR, "python")
+if _py not in sys.path:
+    sys.path.append(_py)
+
+from kiln_edge_lib import VERSION, navi, service, store  # noqa: E402
+from kiln_edge_lib.fileio import write_atomic  # noqa: E402
+
+WEB = {"ui": ("index.html", "text/html; charset=utf-8"),
+       "app.js": ("app.js", "application/javascript; charset=utf-8"),
+       "art.js": ("art.js", "application/javascript; charset=utf-8"),
+       "style.css": ("style.css", "text/css; charset=utf-8")}
+CFG_KEYS = ("extruder", "printer", "heater_bed")
+HELIX_NS, HELIX_KEY = "helix-screen", "pressure_advance"
+WEBSLICER_NS, WEBSLICER_KEY = "webslicer", "tune"
+IDLE = ("standby", "complete", "cancelled", "error")
+
+
+class KilnEdge:
+    def __init__(self, config: ConfigHelper) -> None:
+        self.server = config.get_server()
+        self.menu = config.getboolean("mainsail_menu", True)
+        fm = self.server.lookup_component("file_manager")
+        self.config_dir = fm.get_directory("config")
+        self.gcodes_dir = fm.get_directory("gcodes")
+        self.cfg: Dict[str, Any] = {}
+        self.last_status: Dict[str, Any] = {}
+        self.lock = asyncio.Lock()
+        for name in WEB:
+            self.server.register_endpoint(
+                "/server/kiln_edge/" + name, ["GET"], self._web_handler(name),
+                wrap_result=False, content_type=WEB[name][1], auth_required=False)
+        for name, methods, cb in (("state", ["GET"], self._state),
+                                  ("plan", ["GET"], self._plan),
+                                  ("test", ["POST"], self._test),
+                                  ("save", ["POST"], self._save),
+                                  ("zoffset", ["POST"], self._zoffset),
+                                  ("orca", ["GET"], self._orca),
+                                  ("records", ["GET"], self._records),
+                                  ("forget", ["POST"], self._forget)):
+            self.server.register_endpoint("/server/kiln_edge/" + name, methods, cb)
+        self.server.register_remote_method("kiln_edge_link", self._remote_link)
+        self.server.register_event_handler("server:klippy_ready", self._on_ready)
+
+    async def component_init(self) -> None:
+        if self.menu:
+            try:
+                logging.info("kiln_edge: Mainsail menu %s", navi.add(self.config_dir))
+            except OSError as e:
+                logging.info("kiln_edge: Mainsail menu: %s", e)
+
+    async def close(self) -> None:
+        try:
+            if navi.plugin_enabled(self.config_dir, PLUGIN_NAME) is False:
+                logging.info("kiln_edge: plugin off, Mainsail menu %s",
+                             navi.remove(self.config_dir))
+        except OSError:
+            logging.exception("kiln_edge: Mainsail menu")
+
+    # --- helpers -------------------------------------------------------
+    def _web_handler(self, name: str):
+        fname = WEB[name][0]
+
+        async def handler(web_request: WebRequest) -> str:
+            with open(os.path.join(PLUGIN_DIR, "web", fname), encoding="utf-8") as f:
+                return f.read()
+        return handler
+
+    def _db(self):
+        return self.server.lookup_component("database")
+
+    async def _records(self, web_request: Any = None) -> Dict[str, Any]:
+        recs = await self._db().get_item(store.NAMESPACE, None, {})
+        recs = recs if isinstance(recs, dict) else {}
+        if web_request is None:
+            return recs
+        return {"records": recs}
+
+    async def _status(self) -> Dict[str, Any]:
+        kapis = self.server.lookup_component("klippy_apis")
+        try:
+            return await kapis.query_objects(dict(service.STATUS_OBJECTS))
+        except Exception:
+            return {}
+
+    async def _gcode(self, script: str) -> None:
+        kapis = self.server.lookup_component("klippy_apis")
+        await kapis.run_gcode(script)
+
+    async def _on_ready(self) -> None:
+        kapis = self.server.lookup_component("klippy_apis")
+        try:
+            res = await kapis.query_objects({"configfile": ["settings"]})
+            sett = (res.get("configfile") or {}).get("settings") or {}
+            self.cfg = {k: sett[k] for k in CFG_KEYS if k in sett}
+        except Exception:
+            logging.exception("kiln_edge: configfile")
+        try:
+            st = await kapis.subscribe_objects(
+                {"ifs": ["channel"], "ifs_materials": None, "ad5x_nozzle": ["size"]},
+                self._on_update)
+        except Exception:
+            logging.exception("kiln_edge: subscribe")
+            st = {}
+        self.last_status = {k: v for k, v in (st or {}).items()}
+        await self.sync(apply_now=True)
+
+    async def _on_update(self, status: Dict[str, Any], eventtime: float) -> None:
+        changed_slot = "ifs" in status and "channel" in (status.get("ifs") or {})
+        for k, v in status.items():
+            cur = dict(self.last_status.get(k) or {})
+            cur.update(v)
+            self.last_status[k] = cur
+        if changed_slot or "ifs_materials" in status or "ad5x_nozzle" in status:
+            await self.sync(apply_now=changed_slot)
+
+    async def sync(self, apply_now: bool = False) -> None:
+        """pa1-pa4 from the saved records; with apply_now, the loaded
+        slot's pressure advance is set too (a load that didn't come through
+        G-code: the wrappers in plugin.cfg do it for the others, and once
+        more does no harm)."""
+        async with self.lock:
+            try:
+                st = await self._status()
+                recs = await self._records()
+                slots = service.slots(st)
+                pa = store.slot_pa(recs, slots, service.nozzle(st, self.cfg))
+                macro = st.get("gcode_macro _KILN_EDGE_APPLY")
+                if macro is None:
+                    return   # Klipper hasn't loaded plugin.cfg (restart pending)
+                lines = service.apply_lines(pa, macro)
+                ch = int((st.get("ifs") or {}).get("channel") or 0)
+                if apply_now and service.is_test_print(st):
+                    # a test print sets pressure advance itself, line by
+                    # line: a value sent from here could land between them
+                    apply_now = False
+                if apply_now and 1 <= ch <= 4:
+                    lines.append("_KILN_EDGE_APPLY CHANNEL=%d" % ch)
+                if lines:
+                    await self._gcode("\n".join(lines))
+            except Exception:
+                logging.exception("kiln_edge: pressure advance sync")
+
+    # --- API -----------------------------------------------------------
+    async def _state(self, web_request: WebRequest) -> Dict[str, Any]:
+        st = await self._status()
+        return service.state(st, self.cfg, await self._records(),
+                             await self._z_record())
+
+    async def _plan(self, web_request: WebRequest) -> Dict[str, Any]:
+        st = await self._status()
+        slot = service.slots(st).get(web_request.get_int("slot", 0)) or {}
+        material = slot.get("material") or web_request.get_str("material", "")
+        try:
+            tests = service.plan(material, web_request.get_str("mode", "express"))
+        except service.ServiceError as e:
+            raise self.server.error(str(e), 400)
+        return {"tests": tests, "material": material}
+
+    async def _test(self, web_request: WebRequest) -> Dict[str, Any]:
+        body = web_request.get_args()
+        st = await self._status()
+        if service.is_printing(st):
+            raise self.server.error("A print is running: finish or cancel it first", 409)
+        try:
+            fname, text, layout = service.make_test(st, self.cfg, body)
+        except (service.ServiceError, store.StoreError) as e:
+            raise self.server.error(str(e), 400)
+        path = os.path.join(self.gcodes_dir, fname)
+        await asyncio.get_running_loop().run_in_executor(None, write_atomic, path, text)
+        start = bool(body.get("start"))
+        if start:
+            ps = (st.get("print_stats") or {}).get("state")
+            if ps not in IDLE:
+                raise self.server.error("The printer is busy (%s)" % ps, 409)
+            if (st.get("ifs") or {}).get("busy"):
+                raise self.server.error("The IFS is busy: wait for it to finish", 409)
+            sl = service.slots(st).get(int(body.get("slot"))) or {}
+            load = service.load_first(st, int(body.get("slot")), sl.get("temp") or 220)
+            if load:
+                await self._gcode(load)
+            await self._gcode('SDCARD_PRINT_FILE FILENAME="%s"' % fname)
+        return {"filename": fname, "layout": layout, "started": start,
+                "lines": text.count("\n")}
+
+    async def _save(self, web_request: WebRequest) -> Dict[str, Any]:
+        body = web_request.get_args()
+        st = await self._status()
+        slot = service.slots(st).get(int(body.get("slot") or 0))
+        if not slot or not slot.get("material"):
+            raise self.server.error("pick a slot that names its material", 400)
+        values = body.get("values") or {}
+        tests = [t for t in (body.get("tests") or []) if isinstance(t, str)]
+        noz = service.nozzle(st, self.cfg)
+        db = self._db()
+        try:
+            key = store.save_key(slot)
+            rec = await db.get_item(store.NAMESPACE, key, None)
+            rec = store.merge(rec, slot, noz, values, tests)
+        except store.StoreError as e:
+            raise self.server.error(str(e), 400)
+        await db.insert_item(store.NAMESPACE, key, rec)
+        saved = rec["nozzles"][store.nozzle_key(noz)]
+        also = []
+        if saved.get("pa") is not None:
+            helix = await db.get_item(HELIX_NS, HELIX_KEY, None)
+            await db.insert_item(HELIX_NS, HELIX_KEY, store.helix_merge(
+                helix if isinstance(helix, dict) else {}, slot, saved["pa"],
+                saved.get("temp") or slot.get("temp")))
+            also.append("HelixScreen")
+        if body.get("webslicer"):
+            tune = await db.get_item(WEBSLICER_NS, WEBSLICER_KEY, None)
+            await db.insert_item(WEBSLICER_NS, WEBSLICER_KEY, store.webslicer_merge(
+                tune if isinstance(tune, dict) else {}, slot["material"], noz, saved))
+            also.append("Kiln Fire")
+        await self.sync(apply_now=True)
+        return {"key": key, "saved": saved, "also": also}
+
+    async def _z_record(self) -> Dict[str, Any]:
+        rec = await self._db().get_item(store.PRINTER_NAMESPACE, store.Z_KEY, None)
+        return rec if isinstance(rec, dict) else {}
+
+    async def _zoffset(self, web_request: WebRequest) -> Dict[str, Any]:
+        body = web_request.get_args()
+        async with self.lock:
+            st = await self._status()
+            try:
+                script, new, rec = service.zoffset_save(
+                    st, body, service.nozzle(st, self.cfg), await self._z_record())
+            except service.ServiceError as e:
+                raise self.server.error(str(e), e.code)
+            await self._gcode(script)
+            # read it back: Kiln's SET_GCODE_OFFSET saved it (or refused)
+            after, src = service.saved_z(await self._status())
+            if after is None or src != "saved" or abs(after - new) > 0.0005:
+                raise self.server.error(
+                    "The printer didn't save the Z offset (it reads %s): see the console"
+                    % ("nothing" if after is None else "%.3f mm" % after), 500)
+            await self._db().insert_item(store.PRINTER_NAMESPACE, store.Z_KEY, rec)
+        return {"z": new, "before": rec["last"]["before"], "delta": rec["last"]["delta"]}
+
+    async def _orca(self, web_request: WebRequest) -> Dict[str, Any]:
+        st = await self._status()
+        slot = service.slots(st).get(web_request.get_int("slot", 0))
+        if not slot or not slot.get("material"):
+            raise self.server.error("pick a slot that names its material", 400)
+        _, vals = store.lookup(await self._records(), slot, service.nozzle(st, self.cfg))
+        return {"profile": store.orca_profile(slot, vals, slot.get("bed_temp"))}
+
+    async def _forget(self, web_request: WebRequest) -> Dict[str, Any]:
+        key = web_request.get_str("key")
+        recs = await self._records()
+        if key not in recs:
+            raise self.server.error("nothing saved under %s" % key, 404)
+        await self._db().delete_item(store.NAMESPACE, key)
+        await self.sync(apply_now=True)
+        return {"forgotten": key}
+
+    async def _remote_link(self) -> None:
+        addrs = []
+        try:
+            machine = self.server.lookup_component("machine")
+            net = machine.get_system_info().get("network", {})
+            for iface, d in net.items():
+                for a in d.get("ip_addresses", []):
+                    if a.get("family") == "ipv4" and not a.get(
+                            "is_link_local") and \
+                            not a.get("address", "").startswith("127."):
+                        addrs.append(a["address"])
+        except Exception:
+            pass
+        links = ["http://%s%s" % (a, navi.HREF) for a in addrs] or [navi.HREF]
+        await self._gcode(
+            'RESPOND MSG="Kiln Edge %s (filament tuning): open %s (Mainsail: '
+            'Kiln Edge in the menu)"' % (VERSION, " or ".join(links)))
+
+def load_component(config: ConfigHelper) -> KilnEdge:
+    return KilnEdge(config)

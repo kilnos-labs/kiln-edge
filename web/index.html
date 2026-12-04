@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kiln Edge</title>
+<link rel="stylesheet" href="/server/kiln_edge/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <a class="back" href="/" title="Back to the printer">&larr;</a>
+    <h1>Kiln Edge</h1>
+    <span class="ver" id="ver"></span>
+  </div>
+  <div class="chips" id="chips"></div>
+</header>
+
+<main>
+  <div id="msg" class="msg"></div>
+
+  <!-- 1: the slot -->
+  <section class="card" id="step-slot">
+    <h2>1. Which filament?</h2>
+    <p class="muted small">Kiln Edge tunes the filament in one IFS slot. Its
+      material, brand and name come from the slot (set them on the screen,
+      in the slicer or with Spoolman); the results are kept for that
+      filament and its nozzle size.</p>
+    <div class="slots" id="slots"></div>
+  </section>
+
+  <!-- 2: express or full -->
+  <section class="card hidden" id="step-mode">
+    <h2>2. Quick or full?</h2>
+    <p class="note" id="family-note"></p>
+    <div class="modes">
+      <button class="mode" data-mode="express">
+        <b>Express</b>
+        <span id="express-list"></span>
+      </button>
+      <button class="mode" data-mode="full">
+        <b>Full</b>
+        <span id="full-list"></span>
+      </button>
+    </div>
+  </section>
+
+  <!-- 3: the tests, one at a time -->
+  <section class="card hidden" id="step-test">
+    <div class="progress" id="progress"></div>
+    <h2 id="test-title"></h2>
+    <div class="two">
+      <figure><div id="art-print"></div><figcaption>What it prints</figcaption></figure>
+      <figure><div id="art-look"></div><figcaption>What to look for</figcaption></figure>
+    </div>
+    <p id="test-how"></p>
+    <p class="small muted" id="test-info"></p>
+    <div class="row">
+      <button class="btn" id="print-btn">Print this test</button>
+      <button class="btn ghost" id="skip-btn">Skip</button>
+    </div>
+    <div class="confirm hidden" id="confirm">
+      <p id="confirm-text"></p>
+      <div class="row">
+        <button class="btn" id="confirm-yes">Start the print</button>
+        <button class="btn ghost" id="confirm-no">Not now</button>
+      </div>
+    </div>
+    <div class="pick hidden" id="pick">
+      <h3>Which one looks best?</h3>
+      <p class="small muted" id="pick-help"></p>
+      <div id="pick-art"></div>
+      <div class="row wrap">
+        <label class="small">or type the value <input type="number" id="pick-manual" step="any"></label>
+        <span class="chosen" id="chosen"></span>
+      </div>
+      <div class="row wrap">
+        <button class="btn" id="next-btn" disabled>Use this, next</button>
+        <button class="btn ghost hidden" id="fine-btn">Print a finer pass around it</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- 4: save -->
+  <section class="card hidden" id="step-save">
+    <h2>Results</h2>
+    <table class="results" id="results"></table>
+    <label class="check hidden" id="webslicer-row"><input type="checkbox" id="to-webslicer" checked>
+      Also put flow, retraction and max volumetric speed into Kiln Fire's settings</label>
+    <div class="row wrap">
+      <button class="btn" id="save-btn">Save for this filament</button>
+      <button class="btn ghost" id="orca-btn">OrcaSlicer profile</button>
+      <a class="btn ghost hidden" id="fire-link" target="_blank" rel="noopener">Slice a test model in Kiln Fire</a>
+    </div>
+    <p class="small muted">Pressure advance is set by the printer itself
+      whenever this filament is loaded (any slot, any print). The other
+      values belong in the slicer: the OrcaSlicer profile has them, and
+      Kiln Fire can take them over.</p>
+  </section>
+
+  <!-- the printer's first layer -->
+  <section class="card" id="z-card">
+    <h2>First layer (Z offset)</h2>
+    <p class="muted small">How close the nozzle is to the bed for the first
+      layer. It belongs to the printer, not to a filament: test it once (and
+      again after a nozzle or bed plate change). Full tuning starts with it.</p>
+    <p class="small" id="z-now"></p>
+    <div class="row wrap">
+      <label class="small">Print with <select id="z-slot"></select></label>
+      <button class="btn" id="z-btn">Test the first layer</button>
+    </div>
+  </section>
+
+  <!-- saved filaments -->
+  <section class="card" id="saved-card">
+    <h2>Saved filaments</h2>
+    <div id="saved"></div>
+  </section>
+</main>
+
+<script src="/server/kiln_edge/art.js"></script>
+<script src="/server/kiln_edge/app.js"></script>
+</body>
+</html>

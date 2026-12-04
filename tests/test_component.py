@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""moonraker/components/kiln_edge.py with a stand-in Moonraker: the page
+without login and the API with it; a test print written to gcodes/
+kiln-edge/ and started only when asked and idle; a save stored per
+filament with HelixScreen's and (when asked) Kiln Fire's records merged;
+_KILN_EDGE_APPLY's variables sent when Klipper is ready and when a slot
+changes, the loaded slot's pressure advance applied except during a test
+print; the Mainsail entry; KILN_EDGE's link.
+
+usage: python3 tests/test_component.py
+"""
+import asyncio
+import copy
+import importlib.util
+import json
+import os
+import shutil
+import tempfile
+import unittest
+
+import kedge
+
+spec = importlib.util.spec_from_file_location(
+    "kiln_edge", os.path.join(kedge.PLUGIN, "moonraker", "components", "kiln_edge.py"))
+K = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(K)
+
+STATUS = {
+    "ifs": {"channel": 2, "inserted": [1, 1, 0, 0], "colors": ["", "", "", ""], "busy": False},
+    "ifs_materials": {"slots": {
+        "1": {"type": "PLA", "temp": 210},
+        "2": {"type": "PETG", "temp": 240, "vendor": "Acme", "name": "Clear",
+              "filament_id": 12, "spool_id": 40}}},
+    "ad5x_nozzle": {"size": 0.4},
+    "print_stats": {"state": "standby", "filename": ""},
+    "extruder": {"pressure_advance": 0.04},
+    "ad5x_plugins": {"enabled": ["edge", "webslicer"], "api_version": "1.15"},
+    "gcode_macro _KILN_EDGE_APPLY": {"pa1": -1, "pa2": -1, "pa3": -1, "pa4": -1},
+    "configfile": {"settings": {"extruder": {"pressure_advance": 0.04, "max_temp": 350},
+                                "printer": {"max_velocity": 600}}},
+}
+
+
+class ServerError(Exception):
+    def __init__(self, msg, code=400):
+        super().__init__(msg)
+        self.status_code = code
+
+
+class Klippy:
+    def __init__(self, status):
+        self.status = status
+        self.gcode = []
+        self.subs = []
+
+    async def query_objects(self, objects):
+        return {k: copy.deepcopy(v) for k, v in self.status.items() if k in objects}
+
+    async def subscribe_objects(self, objects, callback=None):
+        self.subs.append(callback)
+        return {k: copy.deepcopy(v) for k, v in self.status.items() if k in objects}
+
+    async def run_gcode(self, script):
+        self.gcode.append(script)
+
+
+class KlippyZ(Klippy):
+    """Kiln's SET_GCODE_OFFSET as far as the save goes: idle, a Z= inside
+    min_z..max_z is saved without the drift; else nothing is saved."""
+
+    def __init__(self, status, refuse=False):
+        super().__init__(status)
+        self.refuse = refuse
+
+    async def run_gcode(self, script):
+        await super().run_gcode(script)
+        if script.startswith("SET_GCODE_OFFSET Z=") and not self.refuse:
+            z = float(script.split("Z=")[1].split()[0])
+            drift = self.status.get("gcode_macro _CHECK_Z_APPLY", {}).get("drift", 0)
+            self.status.setdefault("save_variables", {"variables": {}})
+            self.status["save_variables"]["variables"]["zoffset"] = {"z": round(z - drift, 4)}
+
+
+class DB:
+    def __init__(self):
+        self.ns = {}
+
+    async def get_item(self, ns, key=None, default=None):
+        if key is None:
+            return copy.deepcopy(self.ns[ns]) if ns in self.ns else default
+        return copy.deepcopy(self.ns.get(ns, {}).get(key, default))
+
+    async def insert_item(self, ns, key, value):
+        self.ns.setdefault(ns, {})[key] = copy.deepcopy(value)
+
+    async def delete_item(self, ns, key):
+        del self.ns[ns][key]
+
+
+class FM:
+    def __init__(self, d):
+        self.d = d
+
+    def get_directory(self, root):
+        return os.path.join(self.d, root)
+
+
+class Machine:
+    def get_system_info(self):
+        return {"network": {"wlan0": {"ip_addresses": [
+            {"family": "ipv4", "address": "192.0.2.10", "is_link_local": False}]}}}
+
+
+class Server:
+    def __init__(self, d, status):
+        self.endpoints, self.remote, self.events = {}, {}, {}
+        self.comps = {"file_manager": FM(d), "klippy_apis": Klippy(status),
+                      "machine": Machine(), "database": DB()}
+
+    def register_endpoint(self, path, methods, cb, wrap_result=True, content_type=None,
+                          auth_required=True, **kw):
+        self.endpoints[path] = dict(methods=methods, cb=cb, wrap=wrap_result,
+                                    ctype=content_type, auth=auth_required)
+
+    def register_remote_method(self, name, cb):
+        self.remote[name] = cb
+
+    def register_event_handler(self, name, cb):
+        self.events[name] = cb
+
+    def lookup_component(self, name, default=None):
+        return self.comps.get(name, default)
+
+    def error(self, msg, code=400):
+        return ServerError(msg, code)
+
+
+class Config:
+    def __init__(self, server):
+        self.server = server
+
+    def get_server(self):
+        return self.server
+
+    def getboolean(self, name, default):
+        return default
+
+
+class Req:
+    def __init__(self, args=None):
+        self.args = args or {}
+
+    def get_args(self):
+        return self.args
+
+    def get_int(self, k, default=None):
+        return int(self.args.get(k, default))
+
+    def get_str(self, k, default=None):
+        v = self.args.get(k, default)
+        if v is None:
+            raise ServerError("no %s" % k)
+        return str(v)
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+class Component(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        for d in ("config", "gcodes"):
+            os.makedirs(os.path.join(self.tmp, d))
+        self.status = copy.deepcopy(STATUS)
+        self.server = Server(self.tmp, self.status)
+        self.c = K.load_component(Config(self.server))
+        self.kl = self.server.comps["klippy_apis"]
+        self.db = self.server.comps["database"]
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def call(self, path, args=None):
+        return run(self.server.endpoints["/server/kiln_edge/" + path]["cb"](Req(args)))
+
+    def test_endpoints(self):
+        eps = self.server.endpoints
+        for name in ("ui", "app.js", "art.js", "style.css"):
+            self.assertFalse(eps["/server/kiln_edge/" + name]["auth"])
+            self.assertFalse(eps["/server/kiln_edge/" + name]["wrap"])
+        for name in ("state", "plan", "test", "save", "zoffset", "orca", "records", "forget"):
+            self.assertTrue(eps["/server/kiln_edge/" + name]["auth"], name)
+        self.assertIn("<title>Kiln Edge</title>", self.call("ui"))
+        self.assertIn("kiln_edge_link", self.server.remote)
+
+    def test_state_and_plan(self):
+        st = self.call("state")
+        self.assertEqual(st["slots"][1]["save_key"], "id:12")
+        self.assertTrue(st["webslicer"])
+        self.assertEqual(self.call("plan", {"slot": 2, "mode": "express"})["tests"],
+                         ["pressure_advance", "flow", "retraction"])
+        with self.assertRaises(ServerError):
+            self.call("plan", {"slot": 2, "mode": "slow"})
+
+    def test_make_without_start(self):
+        r = self.call("test", {"slot": 2, "test": "flow"})
+        self.assertFalse(r["started"])
+        path = os.path.join(self.tmp, "gcodes", r["filename"])
+        with open(path) as f:
+            self.assertIn("IFS_MAP_TOOL TOOL=0 SLOT=2", f.read())
+        self.assertTrue(r["filename"].startswith("kiln-edge/"))
+        self.assertEqual(self.kl.gcode, [])
+
+    def test_start(self):
+        r = self.call("test", {"slot": 2, "test": "flow", "start": True})
+        self.assertTrue(r["started"])
+        self.assertEqual(self.kl.gcode, ['SDCARD_PRINT_FILE FILENAME="%s"' % r["filename"]])
+
+    def test_refused_while_busy(self):
+        self.status["print_stats"]["state"] = "printing"
+        with self.assertRaises(ServerError) as e:
+            self.call("test", {"slot": 2, "test": "flow", "start": True})
+        self.assertEqual(e.exception.status_code, 409)
+        self.status["print_stats"]["state"] = "standby"
+        self.status["ifs"]["busy"] = True
+        with self.assertRaises(ServerError):
+            self.call("test", {"slot": 2, "test": "flow", "start": True})
+        self.assertEqual(self.kl.gcode, [])
+        with self.assertRaises(ServerError):
+            self.call("test", {"slot": 3, "test": "flow"})
+
+    def test_save(self):
+        self.db.ns["helix-screen"] = {"pressure_advance": {"filaments": {"7": {"k": 0.02}}},
+                                      "other": 1}
+        self.db.ns["webslicer"] = {"tune": {"quality": "fine"}}
+        r = self.call("save", {"slot": 2, "values": {"pa": 0.045, "flow": 0.98, "retract": 0.8},
+                               "tests": ["pressure_advance", "flow"], "webslicer": True})
+        self.assertEqual(r["key"], "id:12")
+        self.assertEqual(r["also"], ["HelixScreen", "Kiln Fire"])
+        rec = self.db.ns["kiln_edge"]["id:12"]
+        self.assertEqual(rec["nozzles"]["0.4"]["pa"], 0.045)
+        helix = self.db.ns["helix-screen"]
+        self.assertEqual(helix["other"], 1)
+        self.assertEqual(set(helix["pressure_advance"]["filaments"]), {"7", "12"})
+        tune = self.db.ns["webslicer"]["tune"]
+        self.assertEqual(tune["quality"], "fine")
+        self.assertEqual(tune["material"]["PETG"]["flow"], 98)
+        self.assertEqual(tune["nozzle"]["0.4"]["machine"]["retract"], 0.8)
+        # the slot's value goes to Klipper at once
+        self.assertEqual(self.kl.gcode, [
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=pa2 VALUE=0.0450\n"
+            "_KILN_EDGE_APPLY CHANNEL=2"])
+
+    def test_save_without_webslicer_or_pa(self):
+        r = self.call("save", {"slot": 1, "values": {"flow": 0.97}, "tests": ["flow"]})
+        self.assertEqual(r["also"], [])
+        self.assertNotIn("webslicer", self.db.ns)
+        self.assertNotIn("helix-screen", self.db.ns)
+        with self.assertRaises(ServerError):
+            self.call("save", {"slot": 1, "values": {"flow": 2}})
+
+    def test_orca_and_forget(self):
+        self.call("save", {"slot": 2, "values": {"temp": 245, "flow": 0.98}, "tests": []})
+        p = self.call("orca", {"slot": 2})["profile"]
+        self.assertEqual(p["nozzle_temperature"], ["245"])
+        self.assertIn("id:12", self.call("records")["records"])
+        self.call("forget", {"key": "id:12"})
+        self.assertEqual(self.call("records")["records"], {})
+        with self.assertRaises(ServerError):
+            self.call("forget", {"key": "id:12"})
+
+    def test_ready_and_updates(self):
+        self.db.ns["kiln_edge"] = {"type:PLA": {"nozzles": {"0.4": {"pa": 0.03}}}}
+        run(self.server.events["server:klippy_ready"]())
+        self.assertEqual(self.kl.gcode, [
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=pa1 VALUE=0.0300\n"
+            "_KILN_EDGE_APPLY CHANNEL=2"])
+        self.status["gcode_macro _KILN_EDGE_APPLY"]["pa1"] = 0.03
+        cb = self.kl.subs[0]
+        self.kl.gcode.clear()
+        run(cb({"extruder": {"temperature": 200}}, 1.0))
+        self.assertEqual(self.kl.gcode, [])
+        # a slot change that didn't come through G-code
+        self.status["ifs"]["channel"] = 1
+        run(cb({"ifs": {"channel": 1}}, 2.0))
+        self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY CHANNEL=1"])
+        # the filament in slot 1 changes: variables only
+        self.kl.gcode.clear()
+        self.status["ifs_materials"]["slots"]["1"]["type"] = "TPU"
+        run(cb({"ifs_materials": {"slots": {}}}, 3.0))
+        self.assertEqual(self.kl.gcode, [
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=pa1 VALUE=-1"])
+
+    def test_no_apply_during_test_print(self):
+        self.db.ns["kiln_edge"] = {"type:PLA": {"nozzles": {"0.4": {"pa": 0.03}}}}
+        self.status["print_stats"] = {"state": "printing",
+                                      "filename": "kiln-edge/slot1-pla-pressure_advance.gcode"}
+        self.status["gcode_macro _KILN_EDGE_APPLY"]["pa1"] = 0.03
+        self.status["ifs"]["channel"] = 1
+        run(self.c.sync(apply_now=True))
+        self.assertEqual(self.kl.gcode, [])
+        self.status["print_stats"]["filename"] = "benchy.gcode"
+        run(self.c.sync(apply_now=True))
+        self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY CHANNEL=1"])
+
+    def z_status(self, z=-0.05, drift=0.0, refuse=False):
+        self.status["save_variables"] = {"variables": {"zoffset": {"z": z}}}
+        self.status["gcode_macro _AD5X_UNIT"] = {"z_offset": 0.1}
+        self.status["gcode_macro SET_GCODE_OFFSET"] = {"min_z": -1.0, "max_z": 1.0}
+        self.status["gcode_macro _CHECK_Z_APPLY"] = {"drift": drift}
+        self.kl = KlippyZ(self.status, refuse)
+        self.server.comps["klippy_apis"] = self.kl
+
+    def test_zoffset_saved(self):
+        self.z_status(-0.05)
+        r = self.call("zoffset", {"delta": 0.025, "tile": 5, "layer_height": 0.2})
+        self.assertEqual(r, {"z": -0.025, "before": -0.05, "delta": 0.025})
+        self.assertEqual(self.kl.gcode, ["SET_GCODE_OFFSET Z=-0.0250"])
+        self.assertEqual(self.status["save_variables"]["variables"]["zoffset"], {"z": -0.025})
+        rec = self.db.ns["kiln_edge_printer"]["first_layer"]
+        self.assertEqual(rec["last"]["tile"], 5)
+        self.assertEqual(rec["last"]["nozzle"], 0.4)
+        self.assertEqual(rec["last"]["before_source"], "saved")
+        # the page sees it; filament records don't
+        st = self.call("state")
+        self.assertEqual(st["zoffset"]["saved"], -0.025)
+        self.assertEqual(st["zoffset"]["last"]["delta"], 0.025)
+        self.assertEqual(self.call("records")["records"], {})
+        # a second pick goes on from the new saved value; history newest first
+        self.call("zoffset", {"delta": -0.05})
+        rec = self.db.ns["kiln_edge_printer"]["first_layer"]
+        self.assertEqual(rec["last"]["z"], -0.075)
+        self.assertEqual([h["z"] for h in rec["history"]], [-0.075, -0.025])
+
+    def test_zoffset_with_drift(self):
+        # Kiln saves Z= without the drift: it is sent on top
+        self.z_status(0.0, drift=0.02)
+        self.call("zoffset", {"delta": -0.05})
+        self.assertEqual(self.kl.gcode, ["SET_GCODE_OFFSET Z=-0.0300"])
+        self.assertEqual(self.status["save_variables"]["variables"]["zoffset"], {"z": -0.05})
+
+    def test_zoffset_from_unit_cfg(self):
+        self.z_status()
+        self.status["save_variables"] = {"variables": {}}
+        r = self.call("zoffset", {"delta": -0.1})
+        self.assertEqual(r["z"], 0.0)
+        self.assertEqual(self.db.ns["kiln_edge_printer"]["first_layer"]["last"]["before_source"],
+                         "unit.cfg")
+
+    def test_zoffset_refused(self):
+        self.z_status(0.95)
+        for args, code in (({"delta": 0.1}, 400),        # 1.05 mm: outside +-1
+                           ({"delta": "x"}, 400), ({}, 400),
+                           ({"delta": 0.5}, 400)):     # not a pick from the test
+            with self.assertRaises(ServerError) as e:
+                self.call("zoffset", args)
+            self.assertEqual(e.exception.status_code, code, args)
+        for state in ("printing", "paused"):
+            self.status["print_stats"]["state"] = state
+            with self.assertRaises(ServerError) as e:
+                self.call("zoffset", {"delta": 0.025})
+            self.assertEqual(e.exception.status_code, 409)
+        self.status["print_stats"]["state"] = "complete"
+        self.status["ifs"]["busy"] = True
+        with self.assertRaises(ServerError) as e:
+            self.call("zoffset", {"delta": 0.025})
+        self.assertEqual(e.exception.status_code, 409)
+        self.assertEqual(self.kl.gcode, [])
+        self.assertNotIn("kiln_edge_printer", self.db.ns)
+
+    def test_zoffset_not_saved_by_klipper(self):
+        self.z_status(-0.05, refuse=True)
+        with self.assertRaises(ServerError) as e:
+            self.call("zoffset", {"delta": 0.025})
+        self.assertEqual(e.exception.status_code, 500)
+        self.assertNotIn("kiln_edge_printer", self.db.ns)
+
+    def test_first_layer_not_in_filament_record(self):
+        self.call("save", {"slot": 1, "values": {"flow": 0.97},
+                           "tests": ["first_layer", "flow"]})
+        self.assertEqual(self.db.ns["kiln_edge"]["type:PLA"]["nozzles"]["0.4"]["tests"], ["flow"])
+
+    def test_klipper_without_plugin_cfg(self):
+        del self.status["gcode_macro _KILN_EDGE_APPLY"]
+        run(self.c.sync(apply_now=True))
+        self.assertEqual(self.kl.gcode, [])
+
+    def test_menu_and_link(self):
+        run(self.c.component_init())
+        with open(os.path.join(self.tmp, "config", ".theme", "navi.json")) as f:
+            self.assertEqual(json.load(f)[0]["href"], "/server/kiln_edge/ui")
+        run(self.server.remote["kiln_edge_link"]())
+        self.assertIn("http://192.0.2.10/server/kiln_edge/ui", self.kl.gcode[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()

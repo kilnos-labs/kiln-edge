@@ -1,0 +1,521 @@
+# kiln-edge: the test prints, made as G-code here (no slicer needed).
+#
+# Every file starts and ends the way Kiln OS's own slicer profiles do
+# (kiln-orca "(Kiln)", Kiln Fire): the IFS tool map (IFS_MAP_TOOL, public),
+# PRINT_START BED= EXTRUDER= TOOL=0 (heats, homes, levels as the printer is
+# set up, loads the slot, purges at the purge box), the layer count for the
+# screen, and PRINT_END. Before PRINT_END the slot's own pressure advance is
+# put back (_KILN_EDGE_APPLY), since the pressure advance test changes it.
+#
+# Each generator returns (gcode, layout): layout tells the page what is
+# where on the bed, so it can draw the print and turn the pick (a line, a
+# tile, a band) into the value.
+#
+# The AD5X's bed is 220 x 220 mm (X 0-220, Y 0-220 printable); every move
+# here stays inside MARGIN of its edge.
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+import math
+
+from . import VERSION
+from .materials import (FLOW_COARSE, FLOW_FINE_SPAN, FLOW_FINE_STEP, profile,
+                        steps, temp_range)
+
+BED = 220.0
+MARGIN = 15.0
+FILAMENT_AREA = math.pi * 0.875 * 0.875   # 1.75 mm filament
+TRAVEL = 150.0                             # mm/s
+Z_HOP = 0.4
+
+
+class GcodeError(ValueError):
+    pass
+
+
+def line_width(nozzle):
+    return round(nozzle * 1.125, 3)
+
+
+def layer_height(nozzle):
+    return round(min(max(nozzle * 0.5, 0.1), 0.5), 3)
+
+
+def extrusion(length, width, height, flow=1.0):
+    """E (mm of filament) for a line, as OrcaSlicer counts its section: a
+    rectangle with round ends."""
+    area = (width - height) * height + math.pi * (height / 2.0) ** 2
+    return area * length / FILAMENT_AREA * flow
+
+
+class Job:
+    """What the test prints with. slot 1-4; material the slot's type;
+    temp/bed °C (0: the family's); nozzle mm; values the results so far
+    (pa, flow (1.0 = 100 %), retract, max_flow, temp); max_temp the hot
+    end's; max_velocity the printer's (mm/s); title for the file's note."""
+
+    def __init__(self, slot, material, nozzle=0.4, temp=0, bed=0, values=None,
+                 max_temp=300.0, max_velocity=600.0, title=""):
+        if slot not in (1, 2, 3, 4):
+            raise GcodeError("slot must be 1-4")
+        if not 0.1 <= float(nozzle) <= 1.2:
+            raise GcodeError("nozzle size %s mm is not one Kiln OS knows" % nozzle)
+        self.slot = slot
+        self.material = material or "PLA"
+        self.prof = profile(self.material)
+        self.nozzle = float(nozzle)
+        self.values = dict(values or {})
+        self.max_temp = float(max_temp)
+        self.max_velocity = float(max_velocity)
+        t = self.values.get("temp") or temp or self.prof["temp"][0]
+        self.temp = self.clamp_temp(t)
+        self.bed = int(bed or self.prof["bed"])
+        self.title = title or self.material
+
+    def clamp_temp(self, t):
+        return int(min(max(float(t), 170.0), self.max_temp - 10))
+
+    def safe_flow(self):
+        """mm³/s the tests stay under: the tuned melt limit when there is
+        one, else a third of the way up the family's sweep."""
+        if self.values.get("max_flow"):
+            return float(self.values["max_flow"]) * 0.8
+        lo, hi, _ = self.prof["max_flow"]
+        return lo + (hi - lo) / 3.0
+
+    def retract(self):
+        r = self.values.get("retract")
+        if r is None:
+            r = 1.0 if self.prof["family"] != "TPU" else 0.4
+        return float(r)
+
+
+class Writer:
+    def __init__(self, job, test, layers):
+        self.job = job
+        self.out = []
+        self.x = self.y = None
+        self.z = 0.0
+        self.retracted = False
+        self.layer = 0
+        self.hop = True   # off for the stringing towers: a hop hides strings
+        j = job
+        self.add("; Kiln Edge %s: %s test, %s, slot %d, nozzle %s mm"
+                 % (VERSION, test, j.title, j.slot, j.nozzle))
+        self.add("; kiln_edge: test=%s slot=%d material=%s" % (test, j.slot, j.material))
+        self.add("IFS_MAP_TOOL TOOL=0 SLOT=%d" % j.slot)
+        self.add("PRINT_START BED=%d EXTRUDER=%d TOOL=0" % (j.bed, j.temp))
+        self.add("SET_PRINT_STATS_INFO TOTAL_LAYER=%d" % layers)
+        self.add("G90")
+        self.add("M83")
+        self.add("M106 S0")
+        pa = j.values.get("pa")
+        if pa is not None:
+            self.add("SET_PRESSURE_ADVANCE ADVANCE=%.4f" % float(pa))
+
+    def add(self, s):
+        self.out.append(s)
+
+    def check_xy(self, x, y):
+        if not (MARGIN <= x <= BED - MARGIN and MARGIN <= y <= BED - MARGIN):
+            raise GcodeError("move outside the bed: X%.2f Y%.2f" % (x, y))
+
+    def new_layer(self, z):
+        self.layer += 1
+        self.add("SET_PRINT_STATS_INFO CURRENT_LAYER=%d" % self.layer)
+        self.z = round(z, 3)
+        self.add("G1 Z%.3f F600" % self.z)
+
+    def do_retract(self):
+        r = self.job.retract()
+        if not self.retracted and r > 0:
+            self.add("G1 E-%.3f F%d" % (r, self.job.prof["retract_speed"] * 60))
+        self.retracted = True
+
+    def unretract(self):
+        r = self.job.retract()
+        if self.retracted and r > 0:
+            self.add("G1 E%.3f F%d" % (r, self.job.prof["retract_speed"] * 60))
+        self.retracted = False
+
+    def travel(self, x, y, retract=True):
+        self.check_xy(x, y)
+        if self.x is not None and math.hypot(x - self.x, y - self.y) < 0.01:
+            return
+        far = self.x is None or math.hypot(x - self.x, y - self.y) > 2.0
+        if retract and far:
+            self.do_retract()
+            if self.hop:
+                self.add("G1 Z%.3f F600" % (self.z + Z_HOP))
+        self.add("G1 X%.3f Y%.3f F%d" % (x, y, TRAVEL * 60))
+        if retract and far and self.hop:
+            self.add("G1 Z%.3f F600" % self.z)
+        self.x, self.y = x, y
+
+    def extrude(self, x, y, width, height, speed, flow=1.0):
+        self.check_xy(x, y)
+        self.unretract()
+        length = math.hypot(x - self.x, y - self.y)
+        e = extrusion(length, width, height, flow)
+        self.add("G1 X%.3f Y%.3f E%.5f F%d" % (x, y, e, int(speed * 60)))
+        self.x, self.y = x, y
+
+    def finish(self):
+        self.do_retract()
+        self.add("M106 S0")
+        self.add("_KILN_EDGE_APPLY CHANNEL=%d" % self.job.slot)
+        self.add("PRINT_END")
+        return "\n".join(self.out) + "\n"
+
+
+def capped_speed(job, width, height, wanted):
+    """A speed no faster than the safe melt rate and the printer allow."""
+    limit = job.safe_flow() / (width * height)
+    return max(5.0, min(wanted, limit, job.max_velocity))
+
+
+def rect_loop(w, x0, y0, x1, y1, width, height, speed, flow=1.0):
+    w.travel(x0, y0)
+    for x, y in ((x1, y0), (x1, y1), (x0, y1), (x0, y0)):
+        w.extrude(x, y, width, height, speed, flow)
+
+
+def solid_fill(w, x0, y0, x1, y1, width, height, speed, flow, horizontal):
+    """Zigzag lines one line width apart, inside the rectangle."""
+    if horizontal:
+        n = max(1, int((y1 - y0) / width))
+        for i in range(n + 1):
+            y = min(y0 + i * width, y1)
+            a, b = (x0, x1) if i % 2 == 0 else (x1, x0)
+            if i == 0:
+                w.travel(a, y)
+            else:
+                w.extrude(a, y, width, height, speed, flow)
+            w.extrude(b, y, width, height, speed, flow)
+    else:
+        n = max(1, int((x1 - x0) / width))
+        for i in range(n + 1):
+            x = min(x0 + i * width, x1)
+            a, b = (y0, y1) if i % 2 == 0 else (y1, y0)
+            if i == 0:
+                w.travel(x, a)
+            else:
+                w.extrude(x, a, width, height, speed, flow)
+            w.extrude(x, b, width, height, speed, flow)
+
+
+# ---------- pressure advance: lines, slow - fast - slow ----------
+
+def pa_values(job, start=None, end=None, step=None):
+    s, e, st = job.prof["pa"]
+    s = s if start is None else start
+    e = e if end is None else end
+    st = st if step is None else step
+    vals = steps(max(0.0, s), e, st)
+    # never more lines than fit: a coarser step then
+    while len(vals) > 31:
+        st *= 2
+        vals = steps(max(0.0, s), e, st)
+    return vals
+
+
+def pressure_advance(job, start=None, end=None, step=None):
+    ks = pa_values(job, start, end, step)
+    width = line_width(job.nozzle)
+    height = layer_height(job.nozzle)
+    # lines far enough apart to tell, all on the bed (with the frame)
+    gap = round(min(max(4.0, width * 8), 160.0 / (len(ks) + 1)), 2)
+    slow_v, fast_v = job.prof["pa_speed"]
+    fast_v = capped_speed(job, width, height, fast_v)
+    slow_v = min(slow_v, fast_v)
+    x0, x1 = 60.0, 160.0
+    slow_len = 20.0
+    y_first = BED / 2 - gap * (len(ks) - 1) / 2.0
+    w = Writer(job, "pressure_advance", 1)
+    w.new_layer(height)
+    w.add("SET_PRESSURE_ADVANCE ADVANCE=%.4f" % ks[0])
+    # a frame first: primes the nozzle and holds the lines' ends
+    fy0, fy1 = y_first - gap, y_first + gap * len(ks)
+    rect_loop(w, x0 - 12, fy0, x1 + 4, fy1, width, height, slow_v)
+    w.add("M106 S%d" % job.prof["fan"])
+    items = []
+    for i, k in enumerate(ks):
+        y = round(y_first + i * gap, 3)
+        w.add("SET_PRESSURE_ADVANCE ADVANCE=%.4f" % k)
+        w.travel(x0, y)
+        w.extrude(x0 + slow_len, y, width, height, slow_v)
+        w.extrude(x1 - slow_len, y, width, height, fast_v)
+        w.extrude(x1, y, width, height, slow_v)
+        if (i + 1) % 5 == 0:
+            # a tick left of every fifth line, to count by
+            w.travel(x0 - 8, y)
+            w.extrude(x0 - 3, y, width, height, slow_v)
+        items.append({"n": i + 1, "value": k, "y": y})
+    layout = {"test": "pressure_advance", "kind": "lines", "items": items,
+              "x": [x0, x1], "slow": [x0 + slow_len, x1 - slow_len],
+              "speeds": [slow_v, fast_v], "frame": [x0 - 12, fy0, x1 + 4, fy1],
+              "ticks_every": 5}
+    return w.finish(), layout
+
+
+# ---------- flow: nine tiles ----------
+
+def flow_values(centre=None):
+    if centre is None:
+        return steps(*FLOW_COARSE)
+    c = float(centre)
+    return steps(c - FLOW_FINE_SPAN, c + FLOW_FINE_SPAN, FLOW_FINE_STEP)
+
+
+def flow(job, centre=None):
+    vals = flow_values(centre)
+    width = line_width(job.nozzle)
+    height = layer_height(job.nozzle)
+    layers = max(4, int(round(1.0 / height)))
+    tile, gap = 22.0, 8.0
+    cols = 3
+    rows = int(math.ceil(len(vals) / float(cols)))
+    total_w = cols * tile + (cols - 1) * gap
+    total_h = rows * tile + (rows - 1) * gap
+    ox, oy = BED / 2 - total_w / 2, BED / 2 - total_h / 2
+    speed = capped_speed(job, width, height, 60.0)
+    tiles = []
+    for i, v in enumerate(vals):
+        r, c = divmod(i, cols)
+        # tile 1 front left, numbered left to right, front to back
+        x0 = ox + c * (tile + gap)
+        y0 = oy + r * (tile + gap)
+        tiles.append({"n": i + 1, "value": v, "x": round(x0, 2), "y": round(y0, 2),
+                      "size": tile})
+    w = Writer(job, "flow", layers)
+    for layer in range(layers):
+        w.new_layer(height * (layer + 1))
+        if layer == 1:
+            w.add("M106 S%d" % job.prof["fan"])
+        sp = min(speed, 30.0) if layer == 0 else speed
+        for t in tiles:
+            f = t["value"] / 100.0
+            x0, y0 = t["x"], t["y"]
+            x1, y1 = x0 + tile, y0 + tile
+            rect_loop(w, x0, y0, x1, y1, width, height, sp * 0.7, f)
+            inset = width
+            solid_fill(w, x0 + inset, y0 + inset, x1 - inset, y1 - inset,
+                       width, height, sp, f, horizontal=(layer % 2 == 0))
+        if layer == 0:
+            # a dot in front of tile 1 shows which corner is the start
+            t = tiles[0]
+            w.travel(t["x"], t["y"] - 4)
+            w.extrude(t["x"] + 3, t["y"] - 4, width, height, sp * 0.7)
+    layout = {"test": "flow", "kind": "tiles", "items": tiles, "cols": cols,
+              "marker": "a short line in front of tile 1 (front left)"}
+    return w.finish(), layout
+
+
+# ---------- towers: temperature and retraction ----------
+
+def _pillars(w, job, z_from, layers, height, width, speed, per_layer=None):
+    """Two hollow square pillars 30 mm apart, two walls each; the travel
+    between them shows stringing."""
+    side = 10.0
+    centres = ((BED / 2 - 15, BED / 2), (BED / 2 + 15, BED / 2))
+    for i in range(layers):
+        z = z_from + height * (i + 1)
+        w.new_layer(z)
+        if per_layer:
+            per_layer(i, z)
+        for cx, cy in centres:
+            for ring in range(2):
+                h = side / 2 - ring * width
+                rect_loop(w, cx - h, cy - h, cx + h, cy + h, width, height, speed)
+
+
+def _base(w, job, width, height, speed):
+    """A solid base plate under both pillars (one layer)."""
+    w.new_layer(height)
+    x0, x1 = BED / 2 - 24, BED / 2 + 24
+    y0, y1 = BED / 2 - 9, BED / 2 + 9
+    rect_loop(w, x0, y0, x1, y1, width, height, min(speed, 25.0))
+    solid_fill(w, x0 + width, y0 + width, x1 - width, y1 - width, width, height,
+               min(speed, 30.0), 1.0, horizontal=True)
+    return height
+
+
+def temperature(job, centre=None):
+    temps = temp_range(job.material, job.max_temp, centre or job.values.get("temp")
+                       or None)
+    width = line_width(job.nozzle)
+    height = layer_height(job.nozzle)
+    band = 5.0
+    per_band = int(round(band / height))
+    job.temp = temps[0]
+    speed = capped_speed(job, width, height, 40.0)
+    w = Writer(job, "temperature", 1 + per_band * len(temps))
+    z = _base(w, job, width, height, speed)
+    w.hop = False
+    w.add("M106 S%d" % job.prof["fan"])
+    items = []
+    for b, t in enumerate(temps):
+        w.add("M104 S%d" % t)
+        _pillars(w, job, z, per_band, height, width, speed)
+        items.append({"n": b + 1, "value": t, "z": [round(z, 2), round(z + per_band * height, 2)]})
+        z += per_band * height
+    layout = {"test": "temperature", "kind": "bands", "items": items,
+              "band_mm": band, "base_mm": height, "order": "hottest at the bottom"}
+    return w.finish(), layout
+
+
+def retraction(job, start=None, end=None, step=None):
+    s, e, st = job.prof["retract"]
+    vals = steps(s if start is None else start, e if end is None else end,
+                 st if step is None else step)
+    width = line_width(job.nozzle)
+    height = layer_height(job.nozzle)
+    band = 4.0
+    per_band = int(round(band / height))
+    speed = capped_speed(job, width, height, 40.0)
+    w = Writer(job, "retraction", 1 + per_band * len(vals))
+    z = _base(w, job, width, height, speed)
+    w.hop = False
+    w.add("M106 S%d" % job.prof["fan"])
+    items = []
+    for b, r in enumerate(vals):
+        job.values["retract"] = r
+        w.add("; retraction %.2f mm" % r)
+        _pillars(w, job, z, per_band, height, width, speed)
+        items.append({"n": b + 1, "value": r, "z": [round(z, 2), round(z + per_band * height, 2)]})
+        z += per_band * height
+    layout = {"test": "retraction", "kind": "bands", "items": items,
+              "band_mm": band, "base_mm": height, "order": "shortest at the bottom"}
+    return w.finish(), layout
+
+
+# ---------- max volumetric speed: a single wall, faster each band ----------
+
+def max_flow(job, start=None, end=None, step=None):
+    s, e, st = job.prof["max_flow"]
+    vals = steps(s if start is None else start, e if end is None else end,
+                 st if step is None else step)
+    width = round(job.nozzle * 1.2, 3)
+    height = round(min(job.nozzle * 0.75, 0.6), 3)
+    band = 3.0
+    per_band = int(round(band / height))
+    side = 50.0
+    x0, y0 = BED / 2 - side / 2, BED / 2 - side / 2
+    w = Writer(job, "max_flow", 1 + per_band * len(vals))
+    base_h = layer_height(job.nozzle)
+    bw = line_width(job.nozzle)
+    w.new_layer(base_h)
+    rect_loop(w, x0, y0, x0 + side, y0 + side, bw, base_h, 25.0)
+    solid_fill(w, x0 + bw, y0 + bw, x0 + side - bw, y0 + side - bw, bw, base_h,
+               35.0, 1.0, horizontal=True)
+    w.add("M106 S%d" % job.prof["fan"])
+    z = base_h
+    items = []
+    for b, q in enumerate(vals):
+        v = q / (width * height)
+        capped = v > job.max_velocity
+        v = min(v, job.max_velocity)
+        w.add("; %.1f mm3/s: %.0f mm/s" % (q, v))
+        for i in range(per_band):
+            z += height
+            w.new_layer(z)
+            w.travel(x0, y0, retract=False)
+            for x, y in ((x0 + side, y0), (x0 + side, y0 + side), (x0, y0 + side), (x0, y0)):
+                w.extrude(x, y, width, height, v)
+        items.append({"n": b + 1, "value": q, "speed": round(v), "capped": capped,
+                      "z": [round(z - per_band * height, 2), round(z, 2)]})
+    layout = {"test": "max_flow", "kind": "bands", "items": items, "band_mm": band,
+              "base_mm": base_h, "order": "slowest at the bottom"}
+    return w.finish(), layout
+
+
+# ---------- first layer: nine one-layer tiles, each at its own Z offset ----------
+
+# Offsets tried, added to the Z offset the print starts with (mm), the
+# furthest from the bed first: + is further, - is closer.
+Z_DELTAS = (0.125, 0.1, 0.075, 0.05, 0.025, 0.0, -0.025, -0.05, -0.075)
+Z_CLOSEST = 0.4   # never closer than this share of the first layer's height
+
+
+def z_deltas(height):
+    """The tried offsets for a first layer of height mm: Z_DELTAS, the
+    closer ones clamped at -Z_CLOSEST x height (a thin first layer would
+    have the nozzle scrape the bed), repeats dropped. (deltas, clamp or
+    None)."""
+    floor = -round(Z_CLOSEST * height, 3)
+    out, clamped = [], None
+    for d in Z_DELTAS:
+        if d < floor:
+            d, clamped = floor, floor
+        if d not in out:
+            out.append(d)
+    return out, clamped
+
+
+def first_layer(job):
+    """Nine 25 mm squares, one layer each. Each is printed at the print's
+    own Z offset (the saved one, as PRINT_START applied it: recorded with
+    _KILN_EDGE_Z RECORD=1 before the first) plus its delta, set with
+    SET_GCODE_OFFSET Z= MOVE=0 through _KILN_EDGE_Z (in a print, Kiln
+    applies a Z= for that print only, never saves it; PRINT_END puts the
+    saved one back)."""
+    width = line_width(job.nozzle)
+    height = layer_height(job.nozzle)
+    deltas, clamped = z_deltas(height)
+    tile, gap = 25.0, 8.0
+    cols = 3
+    rows = int(math.ceil(len(deltas) / float(cols)))
+    total_w = cols * tile + (cols - 1) * gap
+    total_h = rows * tile + (rows - 1) * gap
+    ox, oy = BED / 2 - total_w / 2, BED / 2 - total_h / 2
+    speed = capped_speed(job, width, height, 30.0)
+    tiles = []
+    for i, d in enumerate(deltas):
+        r, c = divmod(i, cols)
+        # tile 1 front left, numbered left to right, front to back
+        tiles.append({"n": i + 1, "value": d, "x": round(ox + c * (tile + gap), 2),
+                      "y": round(oy + r * (tile + gap), 2), "size": tile})
+    w = Writer(job, "first_layer", 1)
+    w.new_layer(height)
+    w.add("_KILN_EDGE_Z RECORD=1")
+    for t in tiles:
+        x0, y0 = t["x"], t["y"]
+        x1, y1 = x0 + tile, y0 + tile
+        w.add("; tile %d: Z offset %+.3f mm" % (t["n"], t["value"]))
+        w.add('RESPOND MSG="Kiln Edge first layer: tile %d of %d, Z offset %+.3f mm"'
+              % (t["n"], len(tiles), t["value"]))
+        w.add("_KILN_EDGE_Z DELTA=%.3f" % t["value"])
+        # a far travel (tiles are 8 mm apart): up, across, down to the
+        # layer; its Z moves are the ones that apply the new offset
+        w.travel(x0, y0)
+        rect_loop(w, x0, y0, x1, y1, width, height, speed * 0.7)
+        solid_fill(w, x0 + width, y0 + width, x1 - width, y1 - width,
+                   width, height, speed, 1.0, horizontal=False)
+        if t["n"] == 1:
+            # a short line in front of tile 1 shows which corner is the start
+            w.travel(x0, y0 - 4)
+            w.extrude(x0 + 3, y0 - 4, width, height, speed * 0.7)
+    layout = {"test": "first_layer", "kind": "tiles", "items": tiles, "cols": cols,
+              "layer_height": height, "order": "furthest from the bed first",
+              "marker": "a short line in front of tile 1 (front left)",
+              "clamped": clamped,
+              "note": ("The closest tile is held at %.3f mm: %d %% of the %.2f mm "
+                       "first layer." % (clamped, Z_CLOSEST * 100, height))
+              if clamped is not None else ""}
+    return w.finish(), layout
+
+
+GENERATORS = {
+    "first_layer": first_layer,
+    "temperature": temperature,
+    "pressure_advance": pressure_advance,
+    "flow": flow,
+    "retraction": retraction,
+    "max_flow": max_flow,
+}
+
+
+def make(test, job, **kw):
+    if test not in GENERATORS:
+        raise GcodeError("unknown test %r" % test)
+    return GENERATORS[test](job, **kw)

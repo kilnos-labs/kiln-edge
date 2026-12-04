@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""The test prints: every move on the bed, the heaters inside their limits,
+the swept values right, the start and end as Kiln's slicer profiles make
+them."""
+import os
+import re
+import unittest
+
+import kedge  # noqa: F401
+from kiln_edge_lib import gcode as g
+from kiln_edge_lib import materials as m
+
+MATERIALS = ("PLA", "PLA+", "Silk PLA", "Matte PLA", "PLA-CF", "PETG", "PETG-CF",
+             "ABS", "ASA", "PC", "TPU", "TPU 95A", "PA-CF", "Nylon", "HIPS", "")
+NOZZLES = (0.2, 0.25, 0.4, 0.6, 0.8)
+MOVE = re.compile(r"^G1 (?:X(?P<x>[-\d.]+) Y(?P<y>[-\d.]+))?(?: ?Z(?P<z>[-\d.]+))?"
+                  r"(?: ?E(?P<e>[-\d.]+))?(?: F(?P<f>\d+))?$")
+
+
+_ALL = []
+
+
+def every():
+    if not _ALL:
+        _ALL.extend(_make_all())
+    return _ALL
+
+
+def _make_all():
+    for test in m.TESTS:
+        for mat in MATERIALS:
+            for noz in NOZZLES:
+                job = g.Job(3, mat or "PLA", noz)
+                text, layout = g.make(test, job)
+                yield test, mat, noz, job, text, layout
+
+
+class Bounds(unittest.TestCase):
+    def test_moves_on_the_bed(self):
+        for test, mat, noz, job, text, layout in every():
+            z_max = 0
+            for ln in text.splitlines():
+                if not ln.startswith("G1 "):
+                    continue
+                mm = MOVE.match(ln)
+                self.assertIsNotNone(mm, (test, ln))
+                if mm.group("x"):
+                    x, y = float(mm.group("x")), float(mm.group("y"))
+                    self.assertTrue(g.MARGIN <= x <= g.BED - g.MARGIN, (test, mat, noz, ln))
+                    self.assertTrue(g.MARGIN <= y <= g.BED - g.MARGIN, (test, mat, noz, ln))
+                if mm.group("z"):
+                    z_max = max(z_max, float(mm.group("z")))
+                if mm.group("f"):
+                    self.assertLessEqual(int(mm.group("f")) / 60.0, 600.0 + 1e-6)
+            self.assertLess(z_max, 80, (test, mat, noz))
+            self.assertGreater(z_max, 0)
+
+    def test_extrusion_sane(self):
+        for test, mat, noz, job, text, layout in every():
+            total = 0.0
+            for ln in text.splitlines():
+                mm = MOVE.match(ln)
+                if mm and mm.group("e") and mm.group("x"):
+                    e = float(mm.group("e"))
+                    self.assertGreater(e, 0, ln)
+                    total += e
+            # some, and under 5 m of filament for any single test
+            self.assertTrue(5 < total < 5000, (test, mat, noz, total))
+
+    def test_outside_bed_refused(self):
+        w = g.Writer(g.Job(1, "PLA"), "x", 1)
+        with self.assertRaises(g.GcodeError):
+            w.travel(5, 100)
+        with self.assertRaises(g.GcodeError):
+            w.travel(100, 216)
+
+
+class StartEnd(unittest.TestCase):
+    def test_kiln_start_and_end(self):
+        for test, mat, noz, job, text, layout in every():
+            lines = text.splitlines()
+            i_map = lines.index("IFS_MAP_TOOL TOOL=0 SLOT=3")
+            i_start = [i for i, ln in enumerate(lines) if ln.startswith("PRINT_START ")]
+            self.assertEqual(len(i_start), 1)
+            self.assertLess(i_map, i_start[0])
+            self.assertRegex(lines[i_start[0]], r"^PRINT_START BED=\d+ EXTRUDER=\d+ TOOL=0$")
+            self.assertEqual(lines[-1], "PRINT_END")
+            self.assertEqual(lines[-2], "_KILN_EDGE_APPLY CHANNEL=3")
+            self.assertIn("M83", lines[:12])
+            # nothing extrudes before PRINT_START (it heats, homes, purges)
+            for ln in lines[:i_start[0]]:
+                self.assertFalse(ln.startswith("G1"), ln)
+            n = int(re.search(r"TOTAL_LAYER=(\d+)", text).group(1))
+            self.assertEqual(n, text.count("CURRENT_LAYER="), test)
+
+    def test_slot_checked(self):
+        for bad in (0, 5, "1"):
+            with self.assertRaises(g.GcodeError):
+                g.Job(bad, "PLA")
+        with self.assertRaises(g.GcodeError):
+            g.Job(1, "PLA", nozzle=2.0)
+
+
+class SettingsLeftAlone(unittest.TestCase):
+    def test_no_saved_variables_changed(self):
+        # a test print must not change the user's saved settings (purge mode etc.)
+        for test, mat, noz, _job, text, _layout in every():
+            self.assertNotIn("SAVE_VARIABLE", text, (test, mat, noz))
+
+
+class Temperatures(unittest.TestCase):
+    def temps(self, text):
+        out = [int(x) for x in re.findall(r"EXTRUDER=(\d+)", text)]
+        out += [int(x) for x in re.findall(r"^M104 S(\d+)", text, re.M)]
+        return out
+
+    def test_inside_limits(self):
+        for test, mat, noz, job, text, layout in every():
+            for t in self.temps(text):
+                self.assertTrue(170 <= t <= 290, (test, mat, t))
+            b = int(re.search(r"BED=(\d+)", text).group(1))
+            self.assertTrue(40 <= b <= 110, (mat, b))
+
+    def test_hot_end_max_temp(self):
+        job = g.Job(1, "PC", max_temp=280)
+        text, layout = g.temperature(job)
+        self.assertLessEqual(max(self.temps(text)), 270)
+        self.assertEqual(layout["items"][0]["value"], 270)
+
+    def test_tower_hottest_first_five_apart(self):
+        text, layout = g.temperature(g.Job(1, "PETG"))
+        vals = [it["value"] for it in layout["items"]]
+        self.assertEqual(vals, list(range(260, 215, -5)))
+        self.assertEqual([int(x) for x in re.findall(r"^M104 S(\d+)", text, re.M)], vals)
+        self.assertIn("EXTRUDER=260", text)
+
+    def test_tower_centred_on_slot_temp(self):
+        text, layout = g.temperature(g.Job(1, "PLA"), centre=220)
+        vals = [it["value"] for it in layout["items"]]
+        self.assertEqual((vals[0], vals[-1]), (240, 200))
+
+    def test_slot_temp_and_tuned_temp(self):
+        self.assertEqual(g.Job(1, "PLA", temp=205).temp, 205)
+        self.assertEqual(g.Job(1, "PLA", temp=205, values={"temp": 215}).temp, 215)
+        self.assertEqual(g.Job(1, "PLA").temp, 210)
+        self.assertEqual(g.Job(1, "PLA", temp=400, max_temp=300).temp, 290)
+
+
+class Values(unittest.TestCase):
+    def test_pa_lines(self):
+        text, layout = g.pressure_advance(g.Job(2, "PLA"))
+        ks = [it["value"] for it in layout["items"]]
+        self.assertEqual(ks[0], 0.0)
+        self.assertEqual(ks[-1], 0.08)
+        self.assertEqual(len(ks), 17)
+        for a, b in zip(ks, ks[1:]):
+            self.assertAlmostEqual(b - a, 0.005, places=9)
+        sent = [float(x) for x in re.findall(r"SET_PRESSURE_ADVANCE ADVANCE=([\d.]+)", text)]
+        self.assertEqual(sent[1:], ks)   # the first sets it for the frame
+        ys = [it["y"] for it in layout["items"]]
+        self.assertEqual(ys, sorted(ys))
+
+    def test_pa_range_and_cap(self):
+        _, lay = g.pressure_advance(g.Job(2, "PLA"), start=0.02, end=0.06, step=0.002)
+        ks = [it["value"] for it in lay["items"]]
+        self.assertEqual((ks[0], ks[-1], len(ks)), (0.02, 0.06, 21))
+        _, lay = g.pressure_advance(g.Job(2, "PLA"), start=0, end=0.5, step=0.001)
+        self.assertLessEqual(len(lay["items"]), 31)
+
+    def test_pa_fast_speed_capped_by_flow(self):
+        job = g.Job(2, "TPU")
+        _, lay = g.pressure_advance(job)
+        slow, fast = lay["speeds"]
+        self.assertLessEqual(fast, 30)
+        self.assertLessEqual(fast * g.line_width(0.4) * g.layer_height(0.4), job.safe_flow() + 1e-9)
+
+    def test_flow_tiles(self):
+        text, lay = g.flow(g.Job(1, "PLA"))
+        self.assertEqual([t["value"] for t in lay["items"]],
+                         [90.0, 92.5, 95.0, 97.5, 100.0, 102.5, 105.0, 107.5, 110.0])
+        _, lay = g.flow(g.Job(1, "PLA"), centre=102.5)
+        self.assertEqual([t["value"] for t in lay["items"]],
+                         [100.5, 101.0, 101.5, 102.0, 102.5, 103.0, 103.5, 104.0, 104.5])
+
+    def test_flow_changes_extrusion(self):
+        # the same tile path: E grows with the multiplier
+        a = g.extrusion(10, 0.45, 0.2, 0.9)
+        b = g.extrusion(10, 0.45, 0.2, 1.1)
+        self.assertAlmostEqual(b / a, 1.1 / 0.9)
+
+    def test_retraction_bands(self):
+        text, lay = g.retraction(g.Job(1, "PETG"))
+        vals = [it["value"] for it in lay["items"]]
+        self.assertEqual(vals[0], 0.4)
+        self.assertEqual(vals[-1], 2.4)
+        self.assertIn("G1 E-2.400", text)
+        self.assertNotIn("G1 E-2.600", text)
+        # no Z hop on the stringing towers (after the base)
+        body = text.split("retraction 0.40 mm")[1]
+        self.assertNotRegex(body, r"G1 Z[\d.]+ F600\nG1 X")
+
+    def test_max_flow_bands(self):
+        job = g.Job(1, "PLA")
+        text, lay = g.max_flow(job)
+        for it in lay["items"]:
+            w, h = 0.48, 0.3
+            want = min(it["value"] / (w * h), 600)
+            self.assertAlmostEqual(it["speed"], round(want))
+        self.assertTrue(lay["items"][-1]["capped"] is False)
+        self.assertEqual([it["value"] for it in lay["items"]][:3], [8, 10, 12])
+
+    def test_tuned_values_used(self):
+        text, _ = g.flow(g.Job(1, "PLA", values={"pa": 0.035}))
+        self.assertIn("SET_PRESSURE_ADVANCE ADVANCE=0.0350", text)
+        text, _ = g.flow(g.Job(1, "PLA", values={"retract": 0.6}))
+        self.assertIn("G1 E-0.600", text)
+
+
+class FirstLayer(unittest.TestCase):
+    def tiles(self, text):
+        """(delta, the G1 lines printed at it) per tile, in file order."""
+        out, cur = [], None
+        for ln in text.splitlines():
+            mm = re.match(r"^_KILN_EDGE_Z DELTA=([-\d.]+)$", ln)
+            if mm:
+                cur = [float(mm.group(1)), []]
+                out.append(cur)
+            elif cur and ln.startswith("G1 X") and " E" in ln:
+                cur[1].append(ln)
+        return out
+
+    def test_nine_tiles_furthest_first(self):
+        text, lay = g.first_layer(g.Job(1, "PLA"))
+        vals = [t["value"] for t in lay["items"]]
+        self.assertEqual(vals, [0.125, 0.1, 0.075, 0.05, 0.025, 0.0, -0.025, -0.05, -0.075])
+        self.assertEqual([d for d, _ in self.tiles(text)], vals)
+        self.assertTrue(all(lines for _, lines in self.tiles(text)))
+        self.assertEqual(lay["kind"], "tiles")
+        self.assertIsNone(lay["clamped"])
+        self.assertEqual(lay["layer_height"], 0.2)
+        # tile 1 front left, numbered left to right, front to back
+        first, second, fourth = lay["items"][0], lay["items"][1], lay["items"][3]
+        self.assertLess(first["x"], second["x"])
+        self.assertEqual(first["y"], second["y"])
+        self.assertLess(first["y"], fourth["y"])
+
+    def test_one_layer_at_the_offset(self):
+        text, _ = g.first_layer(g.Job(1, "PLA"))
+        lines = text.splitlines()
+        self.assertIn("TOTAL_LAYER=1", text)
+        self.assertEqual(text.count("CURRENT_LAYER="), 1)
+        # the start offset is kept before the first tile changes it
+        i_rec = lines.index("_KILN_EDGE_Z RECORD=1")
+        i_first = [i for i, ln in enumerate(lines) if ln.startswith("_KILN_EDGE_Z DELTA=")][0]
+        self.assertLess(i_rec, i_first)
+        self.assertTrue(all(not ln.startswith("G1 X") or " E" not in ln
+                            for ln in lines[:i_first]))
+        # every extrusion at the layer height; the offset itself is Kiln's
+        zs = {float(z) for z in re.findall(r"^G1 Z([\d.]+) F600$", text, re.M)}
+        self.assertEqual(min(zs), 0.2)
+        self.assertNotIn("SET_GCODE_OFFSET", text)
+        self.assertNotIn("SAVE_VARIABLE", text)
+
+    def test_offset_changes_lifted(self):
+        # the nozzle is up when the offset changes, and comes down after
+        text, _ = g.first_layer(g.Job(1, "PLA"))
+        lines = text.splitlines()
+        n = 0
+        for i, ln in enumerate(lines):
+            if ln.startswith("_KILN_EDGE_Z DELTA="):
+                n += 1
+                after = lines[i + 1:i + 6]
+                # no extrusion before: retract, up, across, down
+                self.assertEqual([a.split()[0] + " " + a.split()[1][0] for a in after[:4]],
+                                 ["G1 E", "G1 Z", "G1 X", "G1 Z"], after)
+                self.assertEqual(after[1], "G1 Z0.600 F600")
+                self.assertEqual(after[3], "G1 Z0.200 F600")
+        self.assertEqual(n, 9)
+
+    def test_clamped_for_thin_layers(self):
+        # 0.25 mm nozzle: 0.125 mm layer, never closer than 0.05 mm
+        text, lay = g.first_layer(g.Job(1, "PLA", nozzle=0.25))
+        vals = [t["value"] for t in lay["items"]]
+        self.assertEqual(vals, [0.125, 0.1, 0.075, 0.05, 0.025, 0.0, -0.025, -0.05])
+        self.assertEqual(lay["clamped"], -0.05)
+        self.assertIn("-0.050 mm", lay["note"])
+        self.assertIn("40 %", lay["note"])
+        # 0.2 mm nozzle: 0.1 mm layer, -0.04 mm
+        _, lay = g.first_layer(g.Job(1, "PLA", nozzle=0.2))
+        self.assertEqual([t["value"] for t in lay["items"]][-2:], [-0.025, -0.04])
+        for noz in NOZZLES:
+            _, lay = g.first_layer(g.Job(1, "PLA", nozzle=noz))
+            h = g.layer_height(noz)
+            self.assertGreaterEqual(min(t["value"] for t in lay["items"]), -0.4 * h - 1e-9)
+
+    def test_marker_in_front_of_tile_one(self):
+        text, lay = g.first_layer(g.Job(1, "PLA"))
+        t1 = lay["items"][0]
+        self.assertIn("G1 X%.3f Y%.3f F" % (t1["x"], t1["y"] - 4), text)
+        self.assertIn("tile 1", lay["marker"])
+
+    def test_slot_material_temps(self):
+        text, _ = g.first_layer(g.Job(2, "PETG", temp=235, bed=75))
+        self.assertIn("PRINT_START BED=75 EXTRUDER=235 TOOL=0", text)
+        self.assertIn("IFS_MAP_TOOL TOOL=0 SLOT=2", text)
+
+
+class Families(unittest.TestCase):
+    def test_family(self):
+        cases = {"PLA": "PLA", "PLA+": "PLA", "pla": "PLA", "Silk PLA": "SPECIAL_PLA",
+                 "PLA Matte": "SPECIAL_PLA", "PLA-CF": "SPECIAL_PLA", "PETG": "PETG",
+                 "PETG-CF": "PETG", "PCTG": "PETG", "ABS": "ABS", "ASA": "ABS", "PC": "ABS",
+                 "TPU": "TPU", "TPU 95A": "TPU", "TPE": "TPU", "PA-CF": "OTHER",
+                 "Nylon": "OTHER", "PVA": "OTHER", "": "PLA", None: "PLA"}
+        for t, fam in cases.items():
+            self.assertEqual(m.family(t), fam, t)
+
+    def test_express_picks(self):
+        self.assertEqual(m.plan("PLA", "express"), ["pressure_advance", "flow"])
+        self.assertEqual(m.plan("Silk PLA", "express"), ["temperature", "pressure_advance", "flow"])
+        self.assertEqual(m.plan("PETG", "express"), ["pressure_advance", "flow", "retraction"])
+        self.assertEqual(m.plan("ASA", "express"), ["pressure_advance", "flow"])
+        self.assertEqual(m.plan("TPU", "express"), ["max_flow", "flow", "retraction"])
+        self.assertEqual(m.plan("PA-CF", "express"), ["pressure_advance", "flow"])
+        self.assertEqual(m.plan("PLA", "full"), list(m.TESTS))
+        self.assertEqual(m.plan("PLA", "full")[:2], ["first_layer", "temperature"])
+        # the first layer is the printer's: in every Full, in no Express
+        for fam, p in m.FAMILIES.items():
+            self.assertNotIn("first_layer", p["express"], fam)
+        for mat in MATERIALS:
+            self.assertIn("first_layer", m.plan(mat, "full"))
+        with self.assertRaises(ValueError):
+            m.plan("PLA", "quick")
+
+    def test_table_complete(self):
+        for fam, p in m.FAMILIES.items():
+            d, lo, hi = p["temp"]
+            self.assertTrue(lo < d < hi, fam)
+            self.assertTrue(set(p["express"]) <= set(m.TESTS), fam)
+            for k in ("pa", "retract", "max_flow"):
+                s, e, st = p[k]
+                self.assertTrue(0 <= s < e and st > 0, (fam, k))
+        self.assertIn("enclosure", m.FAMILIES["ABS"]["note"])
+
+    def test_readme_table_matches(self):
+        with open(os.path.join(kedge.PLUGIN, "README.md")) as f:
+            readme = f.read()
+        for fam, p in m.FAMILIES.items():
+            row = [ln for ln in readme.splitlines() if ln.startswith("| " + p["title"] + " |")]
+            self.assertEqual(len(row), 1, p["title"])
+            cells = [c.strip() for c in row[0].strip("|").split("|")]
+            self.assertEqual(cells[1], ", ".join(m.TEST_TITLES[t].lower() if i else m.TEST_TITLES[t]
+                                                   for i, t in enumerate(p["express"])), fam)
+            self.assertEqual(cells[2], "%d-%d °C" % p["temp"][1:], fam)
+            self.assertEqual(cells[3], "%g-%g" % p["pa"][:2], fam)
+            self.assertEqual(cells[4], "%g-%g mm" % p["retract"][:2], fam)
+            self.assertEqual(cells[5], "%g-%g mm³/s" % p["max_flow"][:2], fam)
+
+
+if __name__ == "__main__":
+    unittest.main()

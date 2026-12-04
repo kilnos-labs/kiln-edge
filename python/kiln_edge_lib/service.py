@@ -1,0 +1,316 @@
+# kiln-edge: the page's API as plain functions. The Moonraker component
+# (moonraker/components/kiln_edge.py) calls these with the printer's status
+# (Klipper objects, as Moonraker's objects/query returns them) and the
+# saved records; it does the database, file and G-code work itself.
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+
+import re
+
+from . import VERSION, gcode, materials, store
+
+STATUS_OBJECTS = {
+    "ifs": ["channel", "inserted", "colors", "busy", "connected", "tool_map"],
+    "ifs_materials": None,
+    "ad5x_nozzle": ["size"],
+    "print_stats": ["state", "filename"],
+    "extruder": ["pressure_advance", "temperature", "target"],
+    "ad5x_plugins": ["enabled", "api_version", "host"],
+    "gcode_macro _KILN_EDGE_APPLY": None,
+    # the Z offset (first layer test): Kiln's saved one, its fallback, the
+    # range Kiln's SET_GCODE_OFFSET accepts, the drift a print start added
+    "save_variables": ["variables"],
+    "gcode_macro _AD5X_UNIT": ["z_offset"],
+    "gcode_macro SET_GCODE_OFFSET": ["min_z", "max_z"],
+    "gcode_macro _CHECK_Z_APPLY": ["drift"],
+    "ad5x_setup": ["state", "step"],
+}
+
+GCODE_DIR = "kiln-edge"
+MIN_API = (1, 14)
+
+
+class ServiceError(ValueError):
+    """code: the HTTP status the API answers with (409: the printer is
+    busy, try again later)."""
+
+    def __init__(self, msg, code=400):
+        super().__init__(msg)
+        self.code = code
+
+
+def parse_api(v):
+    try:
+        major, minor = str(v).strip().strip('"').split(".")[:2]
+        return int(major), int(minor)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_first(status, n, temp):
+    """The command that loads slot n before a test starts, or None when it
+    is loaded already. Run outside a print, the IFS swap flushes the old
+    filament in the purge box whatever the purge mode (nopoop's
+    use_trash_on_print 0 or 2 only skips that in a print), so the test
+    lines start in the slot's own filament; the user's purge mode is left
+    as it is."""
+    loaded = _num(((status or {}).get("ifs") or {}).get("channel"), int)
+    if loaded == n:
+        return None
+    return "IFS_SWAP CHANNEL=%d TEMP=%d HOME=1" % (n, int(temp))
+
+
+def is_printing(status):
+    return (status.get("print_stats") or {}).get("state") in ("printing", "paused")
+
+
+def is_test_print(status):
+    """A Kiln Edge test print is running or paused."""
+    ps = status.get("print_stats") or {}
+    return is_printing(status) and str(ps.get("filename") or "").startswith(GCODE_DIR + "/")
+
+
+def nozzle(status, cfg=None):
+    n = (status.get("ad5x_nozzle") or {}).get("size")
+    if not n:
+        n = ((cfg or {}).get("extruder") or {}).get("nozzle_diameter")
+    try:
+        return float(n) if n else 0.4
+    except (TypeError, ValueError):
+        return 0.4
+
+
+def _num(v, cast=float):
+    try:
+        return cast(v)
+    except (TypeError, ValueError):
+        return 0
+
+
+def slots(status):
+    """The four slots as the page and the store use them:
+    {1: {n, material, color, temp, bed_temp, vendor, name, filament_id,
+    spool_id, inserted, loaded}}."""
+    mats = ((status.get("ifs_materials") or {}).get("slots") or {})
+    ifs = status.get("ifs") or {}
+    inserted = ifs.get("inserted") or [0, 0, 0, 0]
+    colors = ifs.get("colors") or ["", "", "", ""]
+    loaded = _num(ifs.get("channel"), int)
+    out = {}
+    for n in (1, 2, 3, 4):
+        m = mats.get(str(n)) or mats.get(n) or {}
+        colour = str(m.get("color") or (colors[n - 1] if n - 1 < len(colors) else "") or "")
+        out[n] = {
+            "n": n,
+            "material": str(m.get("type") or m.get("material") or ""),
+            "color": colour.lstrip("#"),
+            "temp": _num(m.get("temp"), int),
+            "bed_temp": _num(m.get("bed_temp"), int),
+            "vendor": str(m.get("vendor") or ""),
+            "name": str(m.get("name") or ""),
+            "filament_id": str(m.get("filament_id") or ""),
+            "spool_id": str(m.get("spool_id") or ""),
+            "inserted": bool(inserted[n - 1]) if n - 1 < len(inserted) else False,
+            "loaded": loaded == n,
+        }
+    return out
+
+
+# ---------- the Z offset (first layer test) ----------
+
+Z_LIMITS = (-1.0, 1.0)   # Kiln's SET_GCODE_OFFSET min_z/max_z defaults
+Z_PICK_MAX = 0.2         # a pick further off than this isn't from the test
+Z_HISTORY = 10
+
+
+def _finite(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f - f == 0 else None
+
+
+def saved_z(status):
+    """(z, source): Kiln's saved Z offset (save_variables zoffset.z), else
+    unit.cfg's z_offset it starts from; (None, None) when neither is
+    readable (not Kiln OS, or Klipper not ready)."""
+    zo = ((status.get("save_variables") or {}).get("variables") or {}).get("zoffset")
+    z = _finite(zo.get("z")) if isinstance(zo, dict) else None
+    if z is not None:
+        return z, "saved"
+    z = _finite((status.get("gcode_macro _AD5X_UNIT") or {}).get("z_offset"))
+    if z is not None:
+        return z, "unit.cfg"
+    return None, None
+
+
+def z_limits(status):
+    m = status.get("gcode_macro SET_GCODE_OFFSET") or {}
+    lo, hi = _finite(m.get("min_z")), _finite(m.get("max_z"))
+    return (Z_LIMITS[0] if lo is None else lo, Z_LIMITS[1] if hi is None else hi)
+
+
+def zoffset_state(status, record=None):
+    z, src = saved_z(status)
+    lo, hi = z_limits(status)
+    return {"saved": z, "source": src, "min": lo, "max": hi,
+            "last": (record or {}).get("last")}
+
+
+def zoffset_save(status, body, nozzle_mm, record=None, now=None):
+    """The first layer test's pick saved as the printer's Z offset:
+    (gcode, new_z, record). body: {delta, tile?, layer_height?}. The new
+    offset is the saved one plus the picked tile's delta; only while the
+    printer is idle (Kiln's SET_GCODE_OFFSET saves a Z= then; in a print
+    it would not), and only inside SET_GCODE_OFFSET's range (+-1 mm unless
+    local.cfg changes it). The Z= sent includes _CHECK_Z_APPLY's drift
+    (0 after PRINT_END), since Kiln saves the value without it."""
+    ps = (status.get("print_stats") or {}).get("state")
+    if is_printing(status):
+        raise ServiceError("A print is running: save the Z offset when it has finished", 409)
+    if ps not in ("standby", "complete", "cancelled", "error"):
+        raise ServiceError("The printer is not ready (%s): save the Z offset when it is idle" % ps, 409)
+    if (status.get("ifs") or {}).get("busy"):
+        raise ServiceError("The IFS is busy: wait for it to finish", 409)
+    wiz = status.get("ad5x_setup") or {}
+    if wiz.get("state") in ("running", "waiting_user"):
+        raise ServiceError("The setup wizard is running: finish it first", 409)
+    delta = _finite(body.get("delta"))
+    if delta is None:
+        raise ServiceError("delta must be a number (mm)")
+    if abs(delta) > Z_PICK_MAX:
+        raise ServiceError("%+.3f mm is more than the test tries (+-%.1f mm)" % (delta, Z_PICK_MAX))
+    base, src = saved_z(status)
+    if base is None:
+        raise ServiceError("The printer's saved Z offset can't be read (Kiln OS 1.14 needed)")
+    new = round(base + delta, 4)
+    lo, hi = z_limits(status)
+    if not lo <= new <= hi:
+        raise ServiceError("%.3f mm %+.3f mm = %.3f mm is outside the %.2f to %.2f mm the "
+                           "printer takes: the print start finds the bed with the probe, "
+                           "the offset is only a small correction" % (base, delta, new, lo, hi))
+    drift = _finite((status.get("gcode_macro _CHECK_Z_APPLY") or {}).get("drift")) or 0.0
+    script = "SET_GCODE_OFFSET Z=%.4f" % (new + drift)
+    tile = body.get("tile")
+    entry = {"z": new, "before": round(base, 4), "before_source": src,
+             "delta": round(delta, 4), "tile": int(tile) if isinstance(tile, int) else None,
+             "nozzle": nozzle_mm, "layer_height": _finite(body.get("layer_height")),
+             "updated": store.stamp(now), "by": "kiln-edge %s" % VERSION}
+    rec = dict(record or {})
+    hist = [entry] + list(rec.get("history") or [])
+    rec["last"] = entry
+    rec["history"] = hist[:Z_HISTORY]
+    return script, new, rec
+
+
+def default_pa(cfg):
+    try:
+        return float(((cfg or {}).get("extruder") or {}).get("pressure_advance", 0.0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def state(status, cfg, records, z_record=None):
+    """Everything the page shows at start."""
+    noz = nozzle(status, cfg)
+    sl = slots(status)
+    plugins = (status.get("ad5x_plugins") or {})
+    api = parse_api(plugins.get("api_version"))
+    enabled = plugins.get("enabled") or []
+    out_slots = []
+    for n, s in sl.items():
+        fam = materials.family(s["material"]) if s["material"] else None
+        key, vals = store.lookup(records, s, noz) if s["material"] else (None, {})
+        exact = bool(key) and not key.startswith("type:")
+        out_slots.append(dict(s, family=fam,
+                              family_title=materials.FAMILIES[fam]["title"] if fam else "",
+                              saved=vals, saved_key=key, saved_exact=exact,
+                              save_key=(store.save_key(s) if s["material"] else None)))
+    return {
+        "version": VERSION,
+        "nozzle": noz,
+        "slots": out_slots,
+        "printing": is_printing(status),
+        "ifs_busy": bool((status.get("ifs") or {}).get("busy")),
+        "pressure_advance": (status.get("extruder") or {}).get("pressure_advance"),
+        "default_pa": default_pa(cfg),
+        "api": "%d.%d" % api if api else None,
+        "api_ok": bool(api and api >= MIN_API),
+        "webslicer": "webslicer" in enabled,
+        "host": plugins.get("host") or "",
+        "families": {k: {"title": v["title"], "express": list(v["express"]),
+                         "note": v["note"]} for k, v in materials.FAMILIES.items()},
+        "tests": [{"id": t, "title": materials.TEST_TITLES[t],
+                   "printer": t in materials.PRINTER_TESTS} for t in materials.TESTS],
+        "zoffset": zoffset_state(status, z_record),
+    }
+
+
+def plan(material, mode):
+    try:
+        return materials.plan(material, mode)
+    except ValueError as e:
+        raise ServiceError(str(e))
+
+
+def make_test(status, cfg, body):
+    """(filename, gcode, layout) for one test of one slot.
+    body: {slot, test, values?, centre?, material?}"""
+    try:
+        n = int(body.get("slot"))
+    except (TypeError, ValueError):
+        raise ServiceError("slot must be 1-4")
+    sl = slots(status).get(n)
+    if not sl:
+        raise ServiceError("slot must be 1-4")
+    material = sl["material"] or str(body.get("material") or "")
+    if not material:
+        raise ServiceError("slot %d names no material: load filament with a "
+                           "material set, or pick one on the page" % n)
+    test = body.get("test")
+    if test not in materials.TESTS:
+        raise ServiceError("unknown test %r" % test)
+    values = store.clean_values(body.get("values") or {})
+    ext = (cfg or {}).get("extruder") or {}
+    pr = (cfg or {}).get("printer") or {}
+    title = " ".join(x for x in (sl["vendor"], sl["name"]) if x) or material
+    job = gcode.Job(n, material, nozzle(status, cfg), temp=sl["temp"],
+                    bed=sl["bed_temp"], values=values,
+                    max_temp=_num(ext.get("max_temp"), float) or 300.0,
+                    max_velocity=_num(pr.get("max_velocity"), float) or 600.0,
+                    title=title)
+    kw = {}
+    if body.get("centre") is not None and test in ("flow", "temperature"):
+        kw["centre"] = float(body["centre"])
+    if body.get("range") and test in ("pressure_advance", "retraction", "max_flow"):
+        r = body["range"]
+        kw.update(start=float(r[0]), end=float(r[1]), step=float(r[2]))
+    try:
+        text, layout = gcode.make(test, job, **kw)
+    except gcode.GcodeError as e:
+        raise ServiceError(str(e))
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "-", "%s-%s" % (material, test)).strip("-")
+    fname = "%s/slot%d-%s.gcode" % (GCODE_DIR, n, safe.lower())
+    layout.update(temp=job.temp, bed=job.bed, nozzle=job.nozzle, material=material,
+                  family=job.prof["family"])
+    return fname, text, layout
+
+
+def apply_lines(pa_by_slot, current):
+    """The SET_GCODE_VARIABLE lines that bring _KILN_EDGE_APPLY's per-slot
+    values (pa1-pa4, -1 = nothing saved) to pa_by_slot; [] when they
+    already match."""
+    out = []
+    for n in (1, 2, 3, 4):
+        want = pa_by_slot.get(n)
+        want = -1.0 if want is None else round(float(want), 4)
+        have = (current or {}).get("pa%d" % n)
+        try:
+            have = round(float(have), 4)
+        except (TypeError, ValueError):
+            have = None
+        if have != want:
+            out.append("SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=pa%d "
+                       "VALUE=%s" % (n, ("%.4f" % want) if want >= 0 else "-1"))
+    return out

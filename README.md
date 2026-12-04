@@ -1,0 +1,203 @@
+# Kiln Edge
+
+A Kiln OS plugin for the Flashforge AD5X that helps you tune a new
+filament. A page walks you through short test prints one at a time. Each
+test has pictures of what it prints and what to look for. You tap the best
+result on a drawing of the print, and Kiln Edge keeps the values for that
+filament.
+
+- **Pressure advance** is set by the printer itself whenever that filament
+  is loaded: on a tool change, at the start of a print, or when you load it
+  from the screen.
+- **The first layer (Z offset)** belongs to the printer: the test saves
+  the Z offset every print starts with.
+- **Flow, temperature, retraction and max volumetric speed** belong in the
+  slicer. Kiln Edge gives you an OrcaSlicer filament profile with them, and
+  can put them into Kiln Fire (the web slicer plugin) when that is
+  installed.
+
+Needs Kiln OS with plugin API 1.14 or newer. It runs on both Klipper hosts
+Kiln OS has (klippy and kiln-host): it uses only macros and a Moonraker
+component.
+
+## Using it
+
+1. Switch it on: `ENABLE_PLUGIN NAME=edge`, or in the plugin list.
+2. Open the page: **Kiln Edge** in Mainsail's menu, or run `KILN_EDGE` in
+   Fluidd's console for the link. The page is at `/server/kiln_edge/ui` on
+   the printer's address.
+3. Pick the IFS slot with the new filament. Its material, brand and name
+   come from the slot (set them on the screen, in the slicer, or with
+   Spoolman).
+4. Pick **Express** (the tests that matter most for that material) or
+   **Full** (all six, the first layer first).
+5. For each test: read what to look for, press **Print this test**, check
+   the temperatures in the confirm box, and start it. When it is done and
+   cool, tap the best one on the drawing (or type the value), then go on.
+   You can skip a test, and for flow print a finer pass around your pick.
+6. Press **Save for this filament**.
+
+The first layer test also runs on its own: the **First layer (Z offset)**
+card, with any slot that names its material. Test it once, and again
+after a nozzle or bed plate change.
+
+The test files go to `gcodes/kiln-edge/`. Each one starts like a print from
+Kiln's own slicer profiles (`IFS_MAP_TOOL TOOL=0 SLOT=<slot>`, then
+`PRINT_START`), so the printer heats, homes, levels as set up, loads the
+slot and purges as it always does. At the end it puts the slot's saved
+pressure advance back and runs `PRINT_END`. Nothing starts without the
+confirm on the page, and never while a print is running.
+
+## What each test does
+
+| Test | What it prints | What you pick |
+| --- | --- | --- |
+| First layer (Z offset) | Nine 25 mm squares of one layer, each at a different Z offset: from 0.125 mm further from the bed than the saved offset (tile 1, front left, a short line in front of it) to 0.075 mm closer (tile 9), furthest first | The flattest, smoothest square with the lines joined: no gaps, no ridges or rough, see-through spots; between two, the further one |
+| Temperature | Two hollow pillars on a base, 5 °C cooler every 5 mm band, hottest at the bottom | The band with sharp corners, no strings or sagging, and layers that hold |
+| Pressure advance | Lines that go slow, fast, slow, each with a higher value, in a frame; every fifth line has a mark | The line that stays the same width all along |
+| Flow | Nine small squares, about 1 mm tall, each with a little more filament (90-110 %, then a finer pass of 0.5 % steps around your pick) | The smoothest top: no gaps, no ridges |
+| Retraction | Two pillars, a longer retraction every 4 mm band, no Z hop | The lowest band with a clean gap between the pillars |
+| Max volumetric speed | One thick wall, faster every 3 mm band | The band below the first rough or gappy one |
+
+The first layer squares are printed on top of the Z offset the print
+started with (`_KILN_EDGE_Z RECORD=1` keeps it; each square sets it plus
+its step with Kiln's `SET_GCODE_OFFSET Z= MOVE=0`). Kiln applies a `Z=`
+during a print for that print only, never saves it, and `PRINT_END` (or
+`CANCEL_PRINT`) puts the saved offset back. No square is ever closer than
+40 % of the first layer's height under the saved offset: with a thin first
+layer (a 0.2 or 0.25 mm nozzle) the closest ones are held there, and the
+page says so. Don't baby-step during this test: the squares would no
+longer match their numbers.
+
+Picking a square saves it at once (the printer must be idle): the saved Z
+offset plus the square's step becomes the new saved one, through Kiln's
+`SET_GCODE_OFFSET Z=` (so the console says "Z offset saved"), and the
+page reads it back. A result outside Kiln's range (`min_z`..`max_z`,
+-1 to 1 mm unless `local.cfg` changes them) is refused: the print start
+finds the bed with the probe, so the offset is only a small correction.
+
+Every test is printed at the values found so far: the chosen temperature,
+the pressure advance, and below 80 % of the max volumetric speed once
+that is known.
+
+## Express and full, by material
+
+Express runs the tests that change the most for that kind of filament.
+Full runs all six: the first layer first (the pressure advance lines and
+the tiles are one layer, so a nozzle too far or too close spoils them),
+then temperature. The first layer is never in Express: it is the
+printer's, not the filament's. The ranges below are what the tests
+sweep. The material names come from the slot; anything not listed is
+tuned as "Nylon, carbon fibre or other".
+
+| Family | Express | Temperature sweep | Pressure advance | Retraction | Max volumetric speed |
+| --- | --- | --- | --- | --- | --- |
+| PLA | Pressure advance, flow | 190-230 °C | 0-0.08 | 0.2-2 mm | 8-30 mm³/s |
+| Silk, matte or specialty PLA | Temperature, pressure advance, flow | 195-235 °C | 0-0.08 | 0.2-2 mm | 6-22 mm³/s |
+| PETG | Pressure advance, flow, retraction | 220-260 °C | 0-0.12 | 0.4-2.4 mm | 6-24 mm³/s |
+| ABS, ASA or PC | Pressure advance, flow | 230-270 °C | 0-0.08 | 0.2-2 mm | 8-26 mm³/s |
+| TPU or other flexible | Max volumetric speed, flow, retraction | 200-240 °C | 0-0.1 | 0-1.2 mm | 2-12 mm³/s |
+| Nylon, carbon fibre or other | Pressure advance, flow | 230-270 °C | 0-0.1 | 0.4-2.4 mm | 6-20 mm³/s |
+
+- ASA, PC, nylon (PA), PA-CF, PETG-CF and PLA-CF have their own
+  temperature sweeps inside their family (for example PC 250-290 °C).
+- When the slot names a temperature, the temperature tower is centred on
+  it. The tower always stays 10 °C under the hot end's `max_temp`.
+- ABS, ASA and PC: close the door or use an enclosure and let the bed heat
+  fully, or the tests can lift and warp.
+- TPU: everything prints slowly; express finds the melt limit first.
+- Nylon and fibre-filled filament: dry the spool first, and use a hardened
+  nozzle for carbon or glass fibre.
+
+The table is in code in `python/kiln_edge_lib/materials.py`; a test checks
+that this README matches it.
+
+## Where the results go
+
+- **Kiln Edge's own store**: Moonraker database, namespace `kiln_edge`. One
+  record per filament, with values per nozzle size. The key is the slot's
+  filament id when it has one (`id:<id>`), else brand, name and type
+  (`name:<brand>|<name>|<type>`), else the material type alone
+  (`type:PLA`). A type-only record is used for every filament of that type
+  that has no record of its own. A `.` in a key becomes `_` (Moonraker's database
+  reads a dot as a nested field).
+- **Pressure advance in Klipper**: the plugin's macro `_KILN_EDGE_APPLY`
+  holds a value for each slot. The Moonraker part keeps them up to date
+  from the store. `IFS_SWAP` and `IFS_LOAD` are wrapped (with
+  `rename_existing`) so the loaded slot's value is set right after every
+  load, in the print's own order. A slot change that doesn't come through
+  G-code (an auto-refill) is caught by the Moonraker part. A slot with
+  nothing saved gets the printer's own `[extruder] pressure_advance`.
+- **HelixScreen**: the pressure advance is also written to HelixScreen's
+  own store (`helix-screen` / `pressure_advance`), so the screen shows the
+  last calibration. Other entries there are kept.
+- **Kiln Fire** (when installed and the box is ticked): flow for the
+  material type, retraction and max volumetric speed for the nozzle size,
+  in Kiln Fire's `webslicer` / `tune` record. Everything else there is
+  kept. After saving, a link opens Kiln Fire with a test model and the
+  tuned values (Kiln Fire 0.5.0 or newer; an older one opens as usual).
+- **OrcaSlicer**: the page downloads a filament profile with the tuned
+  temperature, flow ratio, retraction and max volumetric speed. Import it
+  with File, Import, Import Configs. Pressure advance stays off in it,
+  since the printer sets it itself.
+
+- **The Z offset** (first layer test): Kiln's own saved offset
+  (`save_variables` `zoffset`, the one HelixScreen shows), set through
+  `SET_GCODE_OFFSET`. Kiln Edge keeps what it changed in namespace
+  `kiln_edge_printer`, key `first_layer`: the last change (from, by, to,
+  tile, nozzle, time) and the 10 before it. The card on the page shows the
+  saved offset and the last change.
+
+The **Saved filaments** list on the page shows every record, and can
+forget one.
+
+## Klipper side
+
+`plugin.cfg` adds:
+
+- `KILN_EDGE`: prints the page's link in the console.
+- `_KILN_EDGE_APPLY [CHANNEL=<1-4>]`: sets the saved pressure advance for a
+  slot (default: the loaded one). Variables `pa1` to `pa4` (`-1`: nothing
+  saved).
+- `_KILN_EDGE_Z RECORD=1` / `DELTA=<mm>`: the first layer test. RECORD
+  keeps the live Z offset (variable `base`), DELTA sets `base + DELTA`
+  with `SET_GCODE_OFFSET Z= MOVE=0`.
+- `IFS_SWAP` and `IFS_LOAD` wrappers: the original commands run first,
+  unchanged, as `_KILN_EDGE_IFS_SWAP` and `_KILN_EDGE_IFS_LOAD`.
+
+Another plugin that also wraps `IFS_SWAP` or `IFS_LOAD` with
+`rename_existing` works alongside, as long as each uses its own name for
+the original.
+
+## API
+
+The page uses these (Moonraker's usual auth applies):
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /server/kiln_edge/state` | Slots, nozzle, saved values, families |
+| `GET /server/kiln_edge/plan?slot=&mode=express\|full` | The tests to run |
+| `POST /server/kiln_edge/test` | Makes a test print (`{slot, test, values, centre, range, start}`); `start: true` starts it when idle |
+| `POST /server/kiln_edge/save` | Saves results for the slot's filament (`{slot, values, tests, webslicer}`) |
+| `POST /server/kiln_edge/zoffset` | The first layer pick: the saved Z offset plus `delta` becomes the saved one (`{delta, tile, layer_height}`; idle only, `delta` within ±0.2 mm, the result inside `SET_GCODE_OFFSET`'s range) |
+| `GET /server/kiln_edge/orca?slot=` | The slot's OrcaSlicer profile |
+| `GET /server/kiln_edge/records` | Every saved record |
+| `POST /server/kiln_edge/forget` | Deletes one record (`{key}`) |
+
+## Switching it off
+
+`DISABLE_PLUGIN NAME=edge`. The Mainsail menu entry goes (root script
+`root/uninstall.sh`). The saved results stay in Moonraker's database for
+the next time.
+
+## Tests
+
+```
+python3 -m unittest discover -s tests
+KILN_TOOLS=<kiln-os>/tools python3 tests/test_plugin.py   # with Kiln's plugin manager
+<kiln-os>/tools/check_plugin.py .
+```
+
+## Licence
+
+GPL-3.0, see `LICENSE`.
