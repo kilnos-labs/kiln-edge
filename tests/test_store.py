@@ -2,6 +2,7 @@
 """Saved results: the keys, merging, the fallback to the material type,
 the limits, and the records written for HelixScreen, Kiln Fire and
 OrcaSlicer."""
+import json
 import unittest
 
 import kedge  # noqa: F401
@@ -152,7 +153,7 @@ class Orca(unittest.TestCase):
         p = s.orca_profile(SPOOL, {"temp": 245, "flow": 0.975, "retract": 0.8,
                                    "max_flow": 14, "pa": 0.05}, bed=80)
         self.assertEqual(p["type"], "filament")
-        self.assertEqual(p["name"], "Acme Basic  Black (Kiln Edge)")
+        self.assertEqual(p["name"], "Acme Basic Black (Kiln Edge)")   # spaces collapsed
         self.assertEqual(p["nozzle_temperature"], ["245"])
         self.assertEqual(p["filament_flow_ratio"], ["0.975"])
         self.assertEqual(p["filament_retraction_length"], ["0.80"])
@@ -161,13 +162,57 @@ class Orca(unittest.TestCase):
         self.assertEqual(p["hot_plate_temp"], ["80"])
         self.assertEqual(p["default_filament_colour"], ["#112233"])
         for k, v in p.items():
-            if k not in ("type", "name", "from", "instantiation", "inherits"):
+            if k not in ("type", "name", "from", "instantiation", "inherits", "version"):
                 self.assertIsInstance(v, list, k)
+
+    def test_orca_imports_it(self):
+        # what OrcaSlicer's PresetBundle::import_json_presets needs: a
+        # version Semver reads (else the file is skipped: "0 configs
+        # imported"), filament_settings_id (how it knows a filament),
+        # inherits naming one of its system filaments, a user preset
+        p = s.orca_profile(SPOOL, {"flow": 0.975})
+        self.assertRegex(p["version"], r"^\d+\.\d+\.\d+(\.\d+)?$")
+        self.assertEqual(p["filament_settings_id"], [p["name"]])
+        self.assertEqual(p["from"], "User")
+        self.assertEqual(p["instantiation"], "true")
+        self.assertEqual(p["inherits"], "Generic PETG @System")
+        self.assertNotIn("filament_type", p)   # Generic PETG's own
+        json.loads(json.dumps(p))
+
+    def test_orca_bases(self):
+        # names as in OrcaSlicer's resources/profiles/OrcaFilamentLibrary.json
+        library = {"Generic %s @System" % n for n in (
+            "ABS", "ASA", "BVOH", "CoPE", "EVA", "HIPS", "PA", "PA-CF", "PC",
+            "PCTG", "PE", "PETG", "PHA", "PLA", "PLA High Speed", "PLA-CF", "PP",
+            "PPA-CF", "PPA-GF", "PVA", "SBS", "TPU", "PE-CF", "PETG HF", "PETG-CF",
+            "PLA Matte", "PLA Silk", "PP-CF", "PP-GF")}
+        cases = {"PLA": "PLA", "PLA+": "PLA", "Silk PLA": "PLA Silk",
+                 "PLA Matte": "PLA Matte", "PLA-CF": "PLA-CF", "PETG": "PETG",
+                 "PETG HF": "PETG HF", "PETG-CF": "PETG-CF", "ABS": "ABS",
+                 "ASA": "ASA", "PC": "PC", "TPU": "TPU", "TPU 95A": "TPU",
+                 "Nylon": "PA", "PA-CF": "PA-CF", "HIPS": "HIPS", "": "PLA",
+                 "PLA Wood": "PLA", "PVB": "PLA"}
+        for mat, want in cases.items():
+            base, _ = s.orca_base(mat)
+            self.assertEqual(base, "Generic %s @System" % want, mat)
+        for mat in list(cases) + ["Galaxy PLA", "Matte Something", "TPE", "PET"]:
+            self.assertIn(s.orca_base(mat)[0], library, mat)
+        # a type the generic one doesn't name keeps the slot's
+        p = s.orca_profile({"material": "PVB"}, {})
+        self.assertEqual(p["filament_type"], ["PVB"])
+        self.assertEqual(p["inherits"], "Generic PLA @System")
+
+    def test_orca_name_safe(self):
+        # Orca refuses a name that leaves its preset folder
+        p = s.orca_profile({"material": "PLA", "vendor": "A/B", "name": "..\\x: y"}, {})
+        self.assertNotRegex(p["name"], r'[\\/:*?"<>|]')
+        self.assertTrue(p["name"].endswith(" (Kiln Edge)"))
 
     def test_untuned(self):
         p = s.orca_profile({"material": "PLA"}, {})
         self.assertNotIn("nozzle_temperature", p)
         self.assertEqual(p["name"], "PLA (Kiln Edge)")
+        self.assertEqual(p["inherits"], "Generic PLA @System")
 
 
 if __name__ == "__main__":

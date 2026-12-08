@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.2.1
+
+- Fixed: the flow test read about 107.5 % for nearly every filament, and
+  that value over-extruded in OrcaSlicer. The tiles' lines were a full
+  line width apart, where Orca lays them one line spacing apart (width
+  minus height x (1 - pi/4), its rounded line section), so the tiles got
+  about 10 % less plastic than Orca gives the same area. All solid areas
+  (flow tiles, first layer squares, the base plates of the temperature,
+  retraction and max volumetric speed prints) and the two walls of the
+  towers now use Orca's spacing: 100 % on a tile is 100 % in Orca.
+  **Flow values saved with 0.2.0 or older are about 10 % too high: run
+  the flow test again** (they are not changed for you). The first layer
+  squares print a little fuller than before too.
+- Fixed: the max volumetric speed wall counted mm³/s as width x height x
+  speed; Orca counts its rounded section, so each band really pushed
+  about 13 % less than its label. The bands now run at the speed that
+  gives the labelled mm³/s as Orca counts it; a max volumetric speed
+  saved before is on the safe side, rerun the test to get the full value.
+- Fixed: the OrcaSlicer profile imported as "0 configs imported". Orca
+  skips a file without a `version`; the profile now has one and inherits
+  Orca's generic filament for its material (`Generic PLA @System`,
+  `Generic PETG @System`, ...), so what Kiln Edge doesn't tune keeps
+  Orca's defaults. A name with `/` or other path characters is cleaned,
+  since Orca refuses a name that would leave its folder.
+
 ## 0.2.0
 
 - First layer (Z offset) test: nine one-layer squares, each at the saved

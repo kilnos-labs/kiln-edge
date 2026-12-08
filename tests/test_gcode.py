@@ -204,7 +204,8 @@ class Values(unittest.TestCase):
         text, lay = g.max_flow(job)
         for it in lay["items"]:
             w, h = 0.48, 0.3
-            want = min(it["value"] / (w * h), 600)
+            # Orca's volumetric speed: its round-ended section x speed
+            want = min(it["value"] / ((w - h) * h + 3.14159265 * h * h / 4), 600)
             self.assertAlmostEqual(it["speed"], round(want))
         self.assertTrue(lay["items"][-1]["capped"] is False)
         self.assertEqual([it["value"] for it in lay["items"]][:3], [8, 10, 12])
@@ -214,6 +215,77 @@ class Values(unittest.TestCase):
         self.assertIn("SET_PRESSURE_ADVANCE ADVANCE=0.0350", text)
         text, _ = g.flow(g.Job(1, "PLA", values={"retract": 0.6}))
         self.assertIn("G1 E-0.600", text)
+
+
+class OrcaFill(unittest.TestCase):
+    """Solid areas filled the way OrcaSlicer fills them, so 100 % on a flow
+    tile is 100 % in Orca."""
+
+    class Sum(g.Writer):
+        """A Writer that adds up the extruded volume and keeps the lines."""
+
+        def __init__(self):
+            g.Writer.__init__(self, g.Job(1, "PLA"), "x", 1)
+            self.volume = 0.0
+            self.lines = []
+
+        def extrude(self, x, y, width, height, speed, flow=1.0):
+            x0, y0 = self.x, self.y
+            g.Writer.extrude(self, x, y, width, height, speed, flow)
+            length = ((x - x0) ** 2 + (y - y0) ** 2) ** 0.5
+            self.volume += g.extrusion(length, width, height, flow) * g.FILAMENT_AREA
+            self.lines.append(((x0, y0), (x, y)))
+
+    def test_spacing_is_orcas(self):
+        # Flow::spacing(): width - height * (1 - pi/4)
+        self.assertAlmostEqual(g.line_spacing(0.45, 0.2), 0.45 - 0.2 * (1 - 3.14159265 / 4), 6)
+        # the section at that pitch is exactly pitch x height
+        for w, h in ((0.45, 0.2), (0.225, 0.1), (0.9, 0.4), (0.48, 0.3)):
+            self.assertAlmostEqual(g.section(w, h), g.line_spacing(w, h) * h, 9)
+
+    def test_fill_pitch_is_orca_spacing(self):
+        for noz in NOZZLES:
+            wd, h = g.line_width(noz), g.layer_height(noz)
+            s = g.line_spacing(wd, h)
+            for horizontal in (True, False):
+                w = self.Sum()
+                g.solid_fill(w, 60, 60, 82, 82, wd, h, 30, 1.0, horizontal)
+                k = 1 if horizontal else 0
+                rows = sorted({round(a[k], 6) for a, b in w.lines if a[k] == b[k]})
+                pitches = [b - a for a, b in zip(rows, rows[1:])]
+                for p in pitches:
+                    self.assertAlmostEqual(p, s, delta=s * 0.02, msg=(noz, p, s))
+
+    def test_tile_volume_one_layer_height(self):
+        # one flow tile, one layer at 100 %: the loop centred on the
+        # outline plus the fill, over the area they cover (the outline
+        # grown by half a line spacing), is one layer height of plastic
+        for noz in NOZZLES:
+            wd, h = g.line_width(noz), g.layer_height(noz)
+            s = g.line_spacing(wd, h)
+            for size in (22.0, 25.0, 48.0):
+                for horizontal in (True, False):
+                    w = self.Sum()
+                    g.looped_fill(w, 60, 60, 60 + size, 60 + size, wd, h, 20, 30,
+                                  1.0, horizontal)
+                    per_area = w.volume / (size + s) ** 2
+                    self.assertAlmostEqual(per_area / h, 1.0, delta=0.01,
+                                           msg=(noz, size, per_area / h))
+
+    def test_flow_tile_at_100_is_full(self):
+        # the flow test's own tiles: at 100 % the plastic per tile and
+        # layer is one layer height over the tile (within 1 %)
+        job = g.Job(1, "PLA")
+        wd, h = g.line_width(0.4), g.layer_height(0.4)
+        s = g.line_spacing(wd, h)
+        text, lay = g.flow(job)
+        tile = lay["items"][0]["size"]
+        layer = text.split("CURRENT_LAYER=2\n")[1].split("CURRENT_LAYER=3")[0]
+        e = sum(float(x) for x in re.findall(r"^G1 X\S+ Y\S+ E([\d.]+)", layer, re.M))
+        per_tile = e / len(lay["items"])
+        mean_flow = sum(it["value"] for it in lay["items"]) / 100.0 / len(lay["items"])
+        vol = per_tile / mean_flow * g.FILAMENT_AREA
+        self.assertAlmostEqual(vol / (tile + s) ** 2 / h, 1.0, delta=0.01)
 
 
 class FirstLayer(unittest.TestCase):

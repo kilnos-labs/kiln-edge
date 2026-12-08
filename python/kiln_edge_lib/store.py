@@ -31,7 +31,7 @@ import re
 import time
 
 from . import VERSION
-from .materials import PRINTER_TESTS, exact_type
+from .materials import PRINTER_TESTS, exact_type, family
 
 NAMESPACE = "kiln_edge"
 # The printer's own results (not a filament's), namespace kiln_edge_printer:
@@ -233,17 +233,68 @@ def webslicer_merge(tune, material, nozzle, values):
 
 # ---------- OrcaSlicer ----------
 
-def orca_profile(slot, values, bed=None):
-    """A user filament profile OrcaSlicer imports (File > Import > Import
-    Configs): the tuned values on Orca's own defaults."""
+# OrcaSlicer's own generic filaments (resources/profiles/OrcaFilamentLibrary,
+# all printers): the profile inherits the one for its material, so what
+# Kiln Edge doesn't tune (fan, density, temperature range, ...) has Orca's
+# defaults for that material. Exact types first, then by family.
+ORCA_BASES = {
+    "PLA": "PLA", "PLA+": "PLA", "PLAPLUS": "PLA", "PLA-CF": "PLA-CF",
+    "SILKPLA": "PLA Silk", "PLASILK": "PLA Silk", "SILK": "PLA Silk",
+    "MATTEPLA": "PLA Matte", "PLAMATTE": "PLA Matte", "MATTE": "PLA Matte",
+    "PETG": "PETG", "PET": "PETG", "PETG-CF": "PETG-CF", "PETGHF": "PETG HF",
+    "PCTG": "PCTG", "ABS": "ABS", "ASA": "ASA", "PC": "PC", "HIPS": "HIPS",
+    "PA": "PA", "NYLON": "PA", "PA-CF": "PA-CF", "TPU": "TPU", "PVA": "PVA",
+    "PP": "PP", "PE": "PE", "BVOH": "BVOH", "SBS": "SBS", "PHA": "PHA",
+    "EVA": "EVA",
+}
+ORCA_FAMILY_BASES = {"PLA": "PLA", "SPECIAL_PLA": "PLA", "PETG": "PETG",
+                     "ABS": "ABS", "TPU": "TPU", "OTHER": "PLA"}
+# What Orca reads the file as (its import refuses a file without a version)
+ORCA_VERSION = "2.3.0.0"
+
+
+def orca_base(material):
+    """(system filament the profile inherits, exact) for a material type:
+    exact False when only the family matched."""
+    t = exact_type(material) or "PLA"
+    if t in ORCA_BASES:
+        return "Generic %s @System" % ORCA_BASES[t], True
+    if t.startswith("TPU"):
+        return "Generic TPU @System", True
+    fam = family(material)
+    if fam == "SPECIAL_PLA" and "SILK" in t:
+        return "Generic PLA Silk @System", False
+    if fam == "SPECIAL_PLA" and "MATTE" in t:
+        return "Generic PLA Matte @System", False
+    return "Generic %s @System" % ORCA_FAMILY_BASES[fam], False
+
+
+def orca_name(slot):
+    """The profile's name, also Orca's file name for it: no path
+    characters (Orca refuses a name that leaves its folder)."""
     title = " ".join(x for x in (slot.get("vendor"), slot.get("name")) if x) or \
         (slot.get("material") or "Filament")
-    name = "%s (Kiln Edge)" % title
-    typ = (slot.get("material") or "PLA").upper()
+    title = re.sub(r'[\\/:*?"<>|]+', "-", title)
+    title = re.sub(r"\s+", " ", title).strip(" .-") or "Filament"
+    return "%s (Kiln Edge)" % title
+
+
+def orca_profile(slot, values, bed=None):
+    """A user filament profile OrcaSlicer imports (File > Import > Import
+    Configs, a .json): the tuned values over Orca's generic filament for
+    the material. Orca needs "version" (it skips the file without one) and
+    "filament_settings_id" (how it tells a filament profile); "inherits"
+    must name a profile it has, or be empty."""
+    name = orca_name(slot)
+    material = slot.get("material") or "PLA"
+    base, exact = orca_base(material)
     p = {"type": "filament", "name": name, "from": "User", "instantiation": "true",
-         "inherits": "", "filament_settings_id": [name], "filament_type": [typ],
-         "filament_vendor": [slot.get("vendor") or "Generic"],
-         "filament_diameter": ["1.75"]}
+         "inherits": base, "version": ORCA_VERSION,
+         "filament_settings_id": [name],
+         "filament_vendor": [slot.get("vendor") or "Generic"]}
+    if not exact:
+        # a type Orca's generic one doesn't name: keep the slot's
+        p["filament_type"] = [material.upper()]
     if values.get("temp"):
         t = str(int(values["temp"]))
         p["nozzle_temperature"] = [t]

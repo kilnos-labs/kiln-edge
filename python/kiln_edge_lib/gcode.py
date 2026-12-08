@@ -41,11 +41,26 @@ def layer_height(nozzle):
     return round(min(max(nozzle * 0.5, 0.1), 0.5), 3)
 
 
+def section(width, height):
+    """A line's section in mm², as OrcaSlicer counts it: a rectangle with
+    round ends. Orca's volumetric speed is this times the speed."""
+    return (width - height) * height + math.pi * (height / 2.0) ** 2
+
+
 def extrusion(length, width, height, flow=1.0):
-    """E (mm of filament) for a line, as OrcaSlicer counts its section: a
-    rectangle with round ends."""
-    area = (width - height) * height + math.pi * (height / 2.0) ** 2
-    return area * length / FILAMENT_AREA * flow
+    """E (mm of filament) for a line of section()."""
+    return section(width, height) * length / FILAMENT_AREA * flow
+
+
+def line_spacing(width, height):
+    """How far apart OrcaSlicer lays side-by-side lines of this width and
+    height (Flow::spacing): the round sides overlap, so the pitch is
+    width - height * (1 - pi/4). At this pitch the section above times the
+    line length fills exactly pitch x height, so a solid area gets one
+    layer height of plastic per mm² at flow 1.0, as Orca's do; lines a
+    full width apart would fill only spacing/width of it (about 90 % for
+    a 0.4 mm nozzle)."""
+    return width - height * (1.0 - math.pi / 4.0)
 
 
 class Job:
@@ -180,12 +195,32 @@ def rect_loop(w, x0, y0, x1, y1, width, height, speed, flow=1.0):
         w.extrude(x, y, width, height, speed, flow)
 
 
+def fill_pitch(span, width, height):
+    """(lines - 1, pitch) for a zigzag across span mm: Orca's line spacing,
+    evened out so the first and last lines sit on the edges (as Orca's
+    solid infill adjusts its spacing to the area)."""
+    s = line_spacing(width, height)
+    n = max(1, round(span / s))
+    return n, span / n
+
+
+def looped_fill(w, x0, y0, x1, y1, width, height, loop_speed, speed, flow,
+                horizontal):
+    """A solid square as Orca prints one: a loop on the outline, then
+    zigzag fill one line spacing inside it."""
+    rect_loop(w, x0, y0, x1, y1, width, height, loop_speed, flow)
+    inset = line_spacing(width, height)
+    solid_fill(w, x0 + inset, y0 + inset, x1 - inset, y1 - inset,
+               width, height, speed, flow, horizontal)
+
+
 def solid_fill(w, x0, y0, x1, y1, width, height, speed, flow, horizontal):
-    """Zigzag lines one line width apart, inside the rectangle."""
+    """Zigzag lines one Orca line spacing apart (fill_pitch), from edge to
+    edge of the rectangle."""
     if horizontal:
-        n = max(1, int((y1 - y0) / width))
+        n, pitch = fill_pitch(y1 - y0, width, height)
         for i in range(n + 1):
-            y = min(y0 + i * width, y1)
+            y = y1 if i == n else y0 + i * pitch
             a, b = (x0, x1) if i % 2 == 0 else (x1, x0)
             if i == 0:
                 w.travel(a, y)
@@ -193,9 +228,9 @@ def solid_fill(w, x0, y0, x1, y1, width, height, speed, flow, horizontal):
                 w.extrude(a, y, width, height, speed, flow)
             w.extrude(b, y, width, height, speed, flow)
     else:
-        n = max(1, int((x1 - x0) / width))
+        n, pitch = fill_pitch(x1 - x0, width, height)
         for i in range(n + 1):
-            x = min(x0 + i * width, x1)
+            x = x1 if i == n else x0 + i * pitch
             a, b = (y0, y1) if i % 2 == 0 else (y1, y0)
             if i == 0:
                 w.travel(x, a)
@@ -297,10 +332,8 @@ def flow(job, centre=None):
             f = t["value"] / 100.0
             x0, y0 = t["x"], t["y"]
             x1, y1 = x0 + tile, y0 + tile
-            rect_loop(w, x0, y0, x1, y1, width, height, sp * 0.7, f)
-            inset = width
-            solid_fill(w, x0 + inset, y0 + inset, x1 - inset, y1 - inset,
-                       width, height, sp, f, horizontal=(layer % 2 == 0))
+            looped_fill(w, x0, y0, x1, y1, width, height, sp * 0.7, sp, f,
+                        horizontal=(layer % 2 == 0))
         if layer == 0:
             # a dot in front of tile 1 shows which corner is the start
             t = tiles[0]
@@ -325,7 +358,8 @@ def _pillars(w, job, z_from, layers, height, width, speed, per_layer=None):
             per_layer(i, z)
         for cx, cy in centres:
             for ring in range(2):
-                h = side / 2 - ring * width
+                # side by side as Orca lays two walls: one line spacing
+                h = side / 2 - ring * line_spacing(width, height)
                 rect_loop(w, cx - h, cy - h, cx + h, cy + h, width, height, speed)
 
 
@@ -334,9 +368,8 @@ def _base(w, job, width, height, speed):
     w.new_layer(height)
     x0, x1 = BED / 2 - 24, BED / 2 + 24
     y0, y1 = BED / 2 - 9, BED / 2 + 9
-    rect_loop(w, x0, y0, x1, y1, width, height, min(speed, 25.0))
-    solid_fill(w, x0 + width, y0 + width, x1 - width, y1 - width, width, height,
-               min(speed, 30.0), 1.0, horizontal=True)
+    looped_fill(w, x0, y0, x1, y1, width, height, min(speed, 25.0),
+                min(speed, 30.0), 1.0, horizontal=True)
     return height
 
 
@@ -405,14 +438,15 @@ def max_flow(job, start=None, end=None, step=None):
     base_h = layer_height(job.nozzle)
     bw = line_width(job.nozzle)
     w.new_layer(base_h)
-    rect_loop(w, x0, y0, x0 + side, y0 + side, bw, base_h, 25.0)
-    solid_fill(w, x0 + bw, y0 + bw, x0 + side - bw, y0 + side - bw, bw, base_h,
-               35.0, 1.0, horizontal=True)
+    looped_fill(w, x0, y0, x0 + side, y0 + side, bw, base_h, 25.0, 35.0, 1.0,
+                horizontal=True)
     w.add("M106 S%d" % job.prof["fan"])
     z = base_h
     items = []
     for b, q in enumerate(vals):
-        v = q / (width * height)
+        # mm³/s as Orca counts it (section x speed), so the value saved
+        # is the one Orca's max volumetric speed means
+        v = q / section(width, height)
         capped = v > job.max_velocity
         v = min(v, job.max_velocity)
         w.add("; %.1f mm3/s: %.0f mm/s" % (q, v))
@@ -488,9 +522,8 @@ def first_layer(job):
         # a far travel (tiles are 8 mm apart): up, across, down to the
         # layer; its Z moves are the ones that apply the new offset
         w.travel(x0, y0)
-        rect_loop(w, x0, y0, x1, y1, width, height, speed * 0.7)
-        solid_fill(w, x0 + width, y0 + width, x1 - width, y1 - width,
-                   width, height, speed, 1.0, horizontal=False)
+        looped_fill(w, x0, y0, x1, y1, width, height, speed * 0.7, speed, 1.0,
+                    horizontal=False)
         if t["n"] == 1:
             # a short line in front of tile 1 shows which corner is the start
             w.travel(x0, y0 - 4)

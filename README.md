@@ -137,9 +137,13 @@ that this README matches it.
   kept. After saving, a link opens Kiln Fire with a test model and the
   tuned values (Kiln Fire 0.5.0 or newer; an older one opens as usual).
 - **OrcaSlicer**: the page downloads a filament profile with the tuned
-  temperature, flow ratio, retraction and max volumetric speed. Import it
+  temperature, flow ratio, retraction and max volumetric speed, on top of
+  Orca's own generic filament for the material (`Generic PLA @System`,
+  `Generic PETG @System`, ...), which gives everything else. Import it
   with File, Import, Import Configs. Pressure advance stays off in it,
-  since the printer sets it itself.
+  since the printer sets it itself. The test prints lay their lines as
+  Orca does (line spacing, volumetric speed), so a flow of 100 % on a
+  tile is 100 % in Orca.
 
 - **The Z offset** (first layer test): Kiln's own saved offset
   (`save_variables` `zoffset`, the one HelixScreen shows), set through
