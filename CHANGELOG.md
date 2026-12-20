@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.2.2
+
+- Fixed: with the Happy Hare plugin on, Klipper stopped at start with
+  "Existing command 'IFS_SWAP' not found in gcode_macro rename". Kiln Edge
+  wrapped `IFS_SWAP` and `IFS_LOAD` with `rename_existing`; Happy Hare
+  turns Kiln's IFS module off and brings its own `IFS_SWAP` and
+  `IFS_LOAD` macros, and Klipper merged the two into one macro that
+  renamed a command that wasn't there. Kiln Edge now wraps no IFS command:
+  its Moonraker part watches the loaded slot and sets its pressure
+  advance whenever it changes and when a print starts. A swap holds
+  Klipper's G-code queue to its end, so the value still lands right after
+  the swap, before the print's next line.
+- Happy Hare driving the IFS: the slots, their materials and the loaded
+  one come from Happy Hare's gate map (`printer.mmu`), so the pressure
+  advance follows its tool changes, and the page and test prints work.
+  A test print loads its slot with `MMU_CHANGE_TOOL GATE=` before it
+  starts and calls `PRINT_START` without `TOOL=` (no `IFS_MAP_TOOL`).
+  Results saved with Kiln's IFS are found again by brand and name, else
+  by type (Happy Hare keeps no filament id per gate).
+- The `afc` plugin loads through Kiln's IFS: nothing changes there.
+
 ## 0.2.1
 
 - Fixed: the flow test read about 107.5 % for nearly every filament, and

@@ -3,7 +3,9 @@
 # Every file starts and ends the way Kiln OS's own slicer profiles do
 # (kiln-orca "(Kiln)", Kiln Fire): the IFS tool map (IFS_MAP_TOOL, public),
 # PRINT_START BED= EXTRUDER= TOOL=0 (heats, homes, levels as the printer is
-# set up, loads the slot, purges at the purge box), the layer count for the
+# set up, loads the slot, purges at the purge box); with Happy Hare driving
+# the IFS, PRINT_START without TOOL= (the slot is loaded before the print
+# starts, service.load_first), the layer count for the
 # screen, and PRINT_END. Before PRINT_END the slot's own pressure advance is
 # put back (_KILN_EDGE_APPLY), since the pressure advance test changes it.
 #
@@ -67,10 +69,11 @@ class Job:
     """What the test prints with. slot 1-4; material the slot's type;
     temp/bed °C (0: the family's); nozzle mm; values the results so far
     (pa, flow (1.0 = 100 %), retract, max_flow, temp); max_temp the hot
-    end's; max_velocity the printer's (mm/s); title for the file's note."""
+    end's; max_velocity the printer's (mm/s); title for the file's note;
+    engine what drives the IFS ("ifs" Kiln's, "mmu" Happy Hare's)."""
 
     def __init__(self, slot, material, nozzle=0.4, temp=0, bed=0, values=None,
-                 max_temp=300.0, max_velocity=600.0, title=""):
+                 max_temp=300.0, max_velocity=600.0, title="", engine="ifs"):
         if slot not in (1, 2, 3, 4):
             raise GcodeError("slot must be 1-4")
         if not 0.1 <= float(nozzle) <= 1.2:
@@ -86,6 +89,7 @@ class Job:
         self.temp = self.clamp_temp(t)
         self.bed = int(bed or self.prof["bed"])
         self.title = title or self.material
+        self.engine = engine
 
     def clamp_temp(self, t):
         return int(min(max(float(t), 170.0), self.max_temp - 10))
@@ -118,8 +122,14 @@ class Writer:
         self.add("; Kiln Edge %s: %s test, %s, slot %d, nozzle %s mm"
                  % (VERSION, test, j.title, j.slot, j.nozzle))
         self.add("; kiln_edge: test=%s slot=%d material=%s" % (test, j.slot, j.material))
-        self.add("IFS_MAP_TOOL TOOL=0 SLOT=%d" % j.slot)
-        self.add("PRINT_START BED=%d EXTRUDER=%d TOOL=0" % (j.bed, j.temp))
+        if j.engine == "mmu":
+            # Happy Hare: the page loaded the slot's gate before the start
+            # (MMU_CHANGE_TOOL GATE=); no TOOL=, so the start loads nothing
+            # and the user's tool map is left as it is
+            self.add("PRINT_START BED=%d EXTRUDER=%d" % (j.bed, j.temp))
+        else:
+            self.add("IFS_MAP_TOOL TOOL=0 SLOT=%d" % j.slot)
+            self.add("PRINT_START BED=%d EXTRUDER=%d TOOL=0" % (j.bed, j.temp))
         self.add("SET_PRINT_STATS_INFO TOTAL_LAYER=%d" % layers)
         self.add("G90")
         self.add("M83")

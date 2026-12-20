@@ -123,11 +123,12 @@ that this README matches it.
   reads a dot as a nested field).
 - **Pressure advance in Klipper**: the plugin's macro `_KILN_EDGE_APPLY`
   holds a value for each slot. The Moonraker part keeps them up to date
-  from the store. `IFS_SWAP` and `IFS_LOAD` are wrapped (with
-  `rename_existing`) so the loaded slot's value is set right after every
-  load, in the print's own order. A slot change that doesn't come through
-  G-code (an auto-refill) is caught by the Moonraker part. A slot with
-  nothing saved gets the printer's own `[extruder] pressure_advance`.
+  from the store, watches which slot is loaded and sets its value
+  whenever that changes (any load, swap or auto-refill, from a print, the
+  screen, Fluidd or Mainsail) and when a print starts. A swap holds
+  Klipper's G-code queue until it ends, so the value is set right after
+  it, before the print's next line. A slot with nothing saved gets the
+  printer's own `[extruder] pressure_advance`.
 - **HelixScreen**: the pressure advance is also written to HelixScreen's
   own store (`helix-screen` / `pressure_advance`), so the screen shows the
   last calibration. Other entries there are kept.
@@ -166,12 +167,24 @@ forget one.
 - `_KILN_EDGE_Z RECORD=1` / `DELTA=<mm>`: the first layer test. RECORD
   keeps the live Z offset (variable `base`), DELTA sets `base + DELTA`
   with `SET_GCODE_OFFSET Z= MOVE=0`.
-- `IFS_SWAP` and `IFS_LOAD` wrappers: the original commands run first,
-  unchanged, as `_KILN_EDGE_IFS_SWAP` and `_KILN_EDGE_IFS_LOAD`.
+No IFS command is wrapped or replaced (up to 0.2.1 `IFS_SWAP` and
+`IFS_LOAD` were, and Klipper stopped at start with the Happy Hare plugin
+on).
 
-Another plugin that also wraps `IFS_SWAP` or `IFS_LOAD` with
-`rename_existing` works alongside, as long as each uses its own name for
-the original.
+## Who drives the IFS
+
+Kiln Edge works with whichever plugin drives the IFS:
+
+- **Kiln's IFS** (no plugin, or the `afc` plugin, which loads through
+  Kiln): slots, materials and the loaded slot from `printer.ifs` and
+  `printer.ifs_materials`.
+- **Happy Hare** (the `happy-hare` plugin): gates 1-4 as slots 1-4, from
+  Happy Hare's gate map (`printer.mmu`: material, colour, temperature,
+  brand, name, spool). Happy Hare keeps no Spoolman filament id per gate,
+  so a saved result is found by brand and name, else by material type.
+  A test print loads its slot with `MMU_CHANGE_TOOL GATE=` before it
+  starts and calls `PRINT_START` without `TOOL=`, so Happy Hare's tool map
+  stays as it is.
 
 ## API
 
@@ -201,6 +214,15 @@ python3 -m unittest discover -s tests
 KILN_TOOLS=<kiln-os>/tools python3 tests/test_plugin.py   # with Kiln's plugin manager
 <kiln-os>/tools/check_plugin.py .
 ```
+
+With `HAPPY_HARE=<kiln-happy-hare checkout>` the plugin manager test
+also enables Edge together with Happy Hare. `tests/test_klippy.py` starts
+Klipper itself (test mode, no printer) on Edge's `plugin.cfg` alone and
+with Happy Hare's IFS macros: it needs `KLIPPY=<klipper>/klippy`,
+`KLIPPY_PYTHON=` (a Python with greenlet, cffi and jinja2),
+`KLIPPY_DICT=` (an MCU data dictionary, e.g. kiln-os
+`klipper/mcu-dicts/<FLASHED>/mainboard.dict`) and `HAPPY_HARE=`; without
+them it is skipped.
 
 ## Licence
 

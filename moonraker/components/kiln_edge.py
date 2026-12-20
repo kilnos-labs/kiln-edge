@@ -32,10 +32,12 @@
 #   POST /server/kiln_edge/forget         {key}: delete one record
 # Remote method kiln_edge_link (the KILN_EDGE macro): the page's link.
 # Events: when Klipper is ready and whenever a slot's filament or the
-# loaded slot changes, pa1-pa4 are brought up to date; a slot change that
-# didn't come through G-code (an auto-refill) gets the new slot's pressure
-# advance at once (the IFS_SWAP / IFS_LOAD wrappers in plugin.cfg cover
-# the rest).
+# loaded slot changes, pa1-pa4 are brought up to date; every change of the
+# loaded slot (any load, swap or auto-refill) and every print start gets
+# the loaded slot's pressure advance (_KILN_EDGE_APPLY). The loaded slot
+# is Kiln's IFS's (printer.ifs channel) or, with Happy Hare driving the
+# IFS, its gate (printer.mmu). No IFS command is wrapped, so the plugin
+# works whichever plugin drives the IFS.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
@@ -151,8 +153,11 @@ class KilnEdge:
         except Exception:
             logging.exception("kiln_edge: configfile")
         try:
+            # Kiln's IFS or Happy Hare's (owns_ifs): Klipper leaves out the
+            # one that isn't there
             st = await kapis.subscribe_objects(
-                {"ifs": ["channel"], "ifs_materials": None, "ad5x_nozzle": ["size"]},
+                {"ifs": ["channel"], "ifs_materials": None, "ad5x_nozzle": ["size"],
+                 "mmu": service.MMU_FIELDS, "print_stats": ["state"]},
                 self._on_update)
         except Exception:
             logging.exception("kiln_edge: subscribe")
@@ -161,19 +166,29 @@ class KilnEdge:
         await self.sync(apply_now=True)
 
     async def _on_update(self, status: Dict[str, Any], eventtime: float) -> None:
-        changed_slot = "ifs" in status and "channel" in (status.get("ifs") or {})
+        before = service.loaded_slot(self.last_status)
+        was = (self.last_status.get("print_stats") or {}).get("state")
         for k, v in status.items():
             cur = dict(self.last_status.get(k) or {})
             cur.update(v)
             self.last_status[k] = cur
-        if changed_slot or "ifs_materials" in status or "ad5x_nozzle" in status:
-            await self.sync(apply_now=changed_slot)
+        # The loaded slot changed (a swap, load or unload from G-code, the
+        # screen, an auto-refill; Kiln's IFS or Happy Hare), or a print
+        # started (its first slot may have been loaded already, and the
+        # last print may have left another value)
+        apply_now = service.loaded_slot(self.last_status) != before
+        now = (self.last_status.get("print_stats") or {}).get("state")
+        if now == "printing" and was not in ("printing", "paused"):
+            apply_now = True
+        if apply_now or "ifs_materials" in status or "ad5x_nozzle" in status \
+                or "mmu" in status:
+            await self.sync(apply_now=apply_now)
 
     async def sync(self, apply_now: bool = False) -> None:
         """pa1-pa4 from the saved records; with apply_now, the loaded
-        slot's pressure advance is set too (a load that didn't come through
-        G-code: the wrappers in plugin.cfg do it for the others, and once
-        more does no harm)."""
+        slot's pressure advance is set too. Sent while a swap runs, it
+        waits for the swap's end (Klipper's G-code queue), then runs before
+        the print's next line."""
         async with self.lock:
             try:
                 st = await self._status()
@@ -184,13 +199,19 @@ class KilnEdge:
                 if macro is None:
                     return   # Klipper hasn't loaded plugin.cfg (restart pending)
                 lines = service.apply_lines(pa, macro)
-                ch = int((st.get("ifs") or {}).get("channel") or 0)
+                ch = service.loaded_slot(st)
                 if apply_now and service.is_test_print(st):
                     # a test print sets pressure advance itself, line by
                     # line: a value sent from here could land between them
                     apply_now = False
                 if apply_now and 1 <= ch <= 4:
-                    lines.append("_KILN_EDGE_APPLY CHANNEL=%d" % ch)
+                    if service.engine(st) == "mmu":
+                        # Happy Hare shows the next gate during a tool
+                        # change: the macro reads printer.mmu when it runs
+                        # (after the change), not the gate seen now
+                        lines.append("_KILN_EDGE_APPLY")
+                    else:
+                        lines.append("_KILN_EDGE_APPLY CHANNEL=%d" % ch)
                 if lines:
                     await self._gcode("\n".join(lines))
             except Exception:
@@ -228,7 +249,7 @@ class KilnEdge:
             ps = (st.get("print_stats") or {}).get("state")
             if ps not in IDLE:
                 raise self.server.error("The printer is busy (%s)" % ps, 409)
-            if (st.get("ifs") or {}).get("busy"):
+            if service.ifs_busy(st):
                 raise self.server.error("The IFS is busy: wait for it to finish", 409)
             sl = service.slots(st).get(int(body.get("slot"))) or {}
             load = service.load_first(st, int(body.get("slot")), sl.get("temp") or 220)

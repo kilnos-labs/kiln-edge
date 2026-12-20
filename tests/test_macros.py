@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """plugin.cfg's macros as Klipper renders them: the saved pressure advance
-per slot, the printer's own value for a slot with nothing saved, and the
-IFS_SWAP / IFS_LOAD wrappers running the original first."""
+per slot, the printer's own value for a slot with nothing saved, the
+loaded slot from Kiln's IFS or Happy Hare's, and no IFS command wrapped."""
 import unittest
 
 import kedge
@@ -44,38 +44,61 @@ class Apply(unittest.TestCase):
         self.assertEqual(kedge.render(self.cp, APPLY, p), [])
 
 
-class Wrappers(unittest.TestCase):
+class NoWrappers(unittest.TestCase):
+    """No IFS command is wrapped: with Happy Hare driving the IFS (its own
+    [gcode_macro IFS_SWAP], Kiln's Python command not registered) a
+    rename_existing of IFS_SWAP stopped Klipper at start (0.2.1)."""
+
     def setUp(self):
         self.cp = kedge.plugin_cfg()
 
-    def test_swap(self):
-        sec = "gcode_macro IFS_SWAP"
-        self.assertEqual(self.cp.get(sec, "rename_existing"), "_KILN_EDGE_IFS_SWAP")
-        self.assertEqual(kedge.render(self.cp, sec, {}, {"CHANNEL": "3"}, "CHANNEL=3 FORCE=1"),
-                         ["_KILN_EDGE_IFS_SWAP CHANNEL=3 FORCE=1", "_KILN_EDGE_APPLY CHANNEL=3"])
-        self.assertEqual(kedge.render(self.cp, sec, {}, {}, ""), ["_KILN_EDGE_IFS_SWAP"])
+    def test_no_ifs_sections(self):
+        for s in self.cp.sections():
+            self.assertFalse(s.upper().startswith("GCODE_MACRO IFS_"), s)
+            self.assertFalse(s.upper() in ("GCODE_MACRO T0", "GCODE_MACRO T1",
+                                           "GCODE_MACRO T2", "GCODE_MACRO T3"), s)
 
-    def test_load(self):
-        sec = "gcode_macro IFS_LOAD"
-        self.assertEqual(self.cp.get(sec, "rename_existing"), "_KILN_EDGE_IFS_LOAD")
-        self.assertEqual(kedge.render(self.cp, sec, {}, {"SLOT": "1"}, "SLOT=1"),
-                         ["_KILN_EDGE_IFS_LOAD SLOT=1", "_KILN_EDGE_APPLY CHANNEL=1"])
+    def test_no_rename_existing(self):
+        for s in self.cp.sections():
+            self.assertFalse(self.cp.has_option(s, "rename_existing"), s)
 
-    def test_kiln_wraps_python_commands(self):
-        """Both are Kiln's Python commands (klipper/extras/ifs.py), which
-        rename_existing can wrap; a config macro of that name could not
-        be (KILN_TOOLS: checked against Kiln's source)."""
-        import os
-        tools = os.environ.get("KILN_TOOLS")
-        if not tools:
-            self.skipTest("KILN_TOOLS not set")
-        with open(os.path.join(os.path.dirname(tools), "klipper", "extras", "ifs.py")) as f:
-            src = f.read()
-        for cmd, param in (("IFS_SWAP", "CHANNEL"), ("IFS_LOAD", "SLOT")):
-            self.assertIn('"%s"' % cmd, src)
-            self.assertIn("def cmd_%s(self, gcmd):" % cmd, src)
-            self.assertIn("%s=" % param, src.split("cmd_%s_help" % cmd)[1][:200])
-        self.assertIn("self.gcode.register_command(cmd, getattr(self, \"cmd_\" + cmd)", src)
+
+class ApplyHappyHare(unittest.TestCase):
+    """Happy Hare drives the IFS: no printer.ifs; the loaded slot is its
+    gate + 1 while a strand is in the nozzle (printer.mmu filament)."""
+
+    def setUp(self):
+        self.cp = kedge.plugin_cfg()
+
+    def printer(self, gate, filament="Loaded"):
+        p = printer()
+        del p["ifs"]
+        p["mmu"] = {"gate": gate, "filament": filament}
+        return p
+
+    def test_loaded_gate(self):
+        self.assertEqual(kedge.render(self.cp, APPLY, self.printer(1)),
+                         ["SET_PRESSURE_ADVANCE ADVANCE=0.045"])
+        self.assertEqual(kedge.render(self.cp, APPLY, self.printer(3)),
+                         ["SET_PRESSURE_ADVANCE ADVANCE=0.0"])
+
+    def test_not_loaded(self):
+        for gate, fil in ((1, "Unloaded"), (1, "Unknown"), (-1, "Loaded"),
+                          (-2, "Loaded"), (5, "Loaded")):
+            self.assertEqual(kedge.render(self.cp, APPLY, self.printer(gate, fil)), [],
+                             (gate, fil))
+
+    def test_channel_param_wins(self):
+        self.assertEqual(kedge.render(self.cp, APPLY, self.printer(1), {"CHANNEL": "1"}),
+                         ["SET_PRESSURE_ADVANCE ADVANCE=0.04"])
+
+    def test_kiln_ifs_first(self):
+        # printer.ifs there (Kiln's IFS, the afc plugin): it is the one read
+        p = printer(2)
+        p["mmu"] = {"gate": 0, "filament": "Loaded"}
+        self.assertEqual(kedge.render(self.cp, APPLY, p),
+                         ["SET_PRESSURE_ADVANCE ADVANCE=0.045"])
+
 
 class FirstLayerZ(unittest.TestCase):
     SEC = "gcode_macro _KILN_EDGE_Z"

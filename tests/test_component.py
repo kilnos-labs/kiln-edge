@@ -4,8 +4,9 @@ without login and the API with it; a test print written to gcodes/
 kiln-edge/ and started only when asked and idle; a save stored per
 filament with HelixScreen's and (when asked) Kiln Fire's records merged;
 _KILN_EDGE_APPLY's variables sent when Klipper is ready and when a slot
-changes, the loaded slot's pressure advance applied except during a test
-print; the Mainsail entry; KILN_EDGE's link.
+changes, the loaded slot's pressure advance applied when it changes and
+when a print starts, except during a test print; the same with Happy Hare
+driving the IFS (printer.mmu); the Mainsail entry; KILN_EDGE's link.
 
 usage: python3 tests/test_component.py
 """
@@ -303,6 +304,91 @@ class Component(unittest.TestCase):
         self.status["print_stats"]["filename"] = "benchy.gcode"
         run(self.c.sync(apply_now=True))
         self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY CHANNEL=1"])
+
+    def test_print_start_applies(self):
+        # the first slot may have been loaded already: no slot change, but
+        # the print start sets its value (the last print may have left another)
+        run(self.server.events["server:klippy_ready"]())
+        cb = self.kl.subs[0]
+        self.kl.gcode.clear()
+        self.status["print_stats"]["state"] = "printing"
+        self.status["print_stats"]["filename"] = "benchy.gcode"
+        run(cb({"print_stats": {"state": "printing"}}, 1.0))
+        self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY CHANNEL=2"])
+        # paused and resumed: not a new start
+        self.kl.gcode.clear()
+        for state in ("paused", "printing"):
+            self.status["print_stats"]["state"] = state
+            run(cb({"print_stats": {"state": state}}, 2.0))
+        self.assertEqual(self.kl.gcode, [])
+        # the same slot reported again: nothing
+        run(cb({"ifs": {"channel": 2}}, 3.0))
+        self.assertEqual(self.kl.gcode, [])
+
+    def test_test_print_start_left_alone(self):
+        run(self.server.events["server:klippy_ready"]())
+        cb = self.kl.subs[0]
+        self.kl.gcode.clear()
+        self.status["print_stats"] = {"state": "printing",
+                                      "filename": "kiln-edge/slot2-petg-flow.gcode"}
+        run(cb({"print_stats": {"state": "printing"}}, 1.0))
+        self.assertEqual(self.kl.gcode, [])
+
+    def happy_hare(self):
+        """Happy Hare drives the IFS: no printer.ifs / ifs_materials."""
+        del self.status["ifs"]
+        del self.status["ifs_materials"]
+        self.status["mmu"] = {
+            "gate": 1, "filament": "Loaded", "action": "Idle", "num_gates": 4,
+            "gate_status": [1, 1, 0, 0], "gate_material": ["PLA", "PETG", "", ""],
+            "gate_color": ["", "", "", ""], "gate_temperature": [210, 240, 0, 0],
+            "gate_vendor": ["", "Acme", "", ""], "gate_filament_name": ["", "Clear", "", ""],
+            "gate_spool_id": [-1, 40, -1, -1]}
+
+    def test_happy_hare_subscribed(self):
+        self.happy_hare()
+        run(self.server.events["server:klippy_ready"]())
+        self.assertIn("mmu", self.c.last_status)
+        self.assertNotIn("ifs", self.c.last_status)
+
+    def test_happy_hare_ready_and_tool_changes(self):
+        self.happy_hare()
+        self.db.ns["kiln_edge"] = {"type:PLA": {"nozzles": {"0.4": {"pa": 0.03}}},
+                                   "name:acme|clear|petg": {"nozzles": {"0.4": {"pa": 0.05}}}}
+        run(self.server.events["server:klippy_ready"]())
+        # no CHANNEL=: the macro reads printer.mmu when it runs
+        self.assertEqual(self.kl.gcode, [
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=pa1 VALUE=0.0300\n"
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=pa2 VALUE=0.0500\n"
+            "_KILN_EDGE_APPLY"])
+        self.status["gcode_macro _KILN_EDGE_APPLY"].update(pa1=0.03, pa2=0.05)
+        cb = self.kl.subs[0]
+        # a tool change: unloaded, then gate 0 loaded
+        self.kl.gcode.clear()
+        self.status["mmu"].update(filament="Unloaded", action="Unloading")
+        run(cb({"mmu": {"filament": "Unloaded", "action": "Unloading"}}, 1.0))
+        self.assertEqual(self.kl.gcode, [])     # nothing loaded: nothing to set
+        self.status["mmu"].update(gate=0, filament="Loaded", action="Idle")
+        run(cb({"mmu": {"gate": 0, "filament": "Loaded", "action": "Idle"}}, 2.0))
+        self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY"])
+        # the gate map changes (a new spool in gate 0): variables only
+        self.kl.gcode.clear()
+        self.status["mmu"]["gate_material"] = ["TPU", "PETG", "", ""]
+        run(cb({"mmu": {"gate_material": ["TPU", "PETG", "", ""]}}, 3.0))
+        self.assertEqual(self.kl.gcode, [
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=pa1 VALUE=-1"])
+
+    def test_happy_hare_test_print(self):
+        self.happy_hare()
+        r = self.call("test", {"slot": 1, "test": "flow", "start": True})
+        self.assertEqual(self.kl.gcode, ["M104 S210\nMMU_CHANGE_TOOL GATE=0",
+                                         'SDCARD_PRINT_FILE FILENAME="%s"' % r["filename"]])
+        with open(os.path.join(self.tmp, "gcodes", r["filename"])) as f:
+            self.assertNotIn("IFS_MAP_TOOL", f.read())
+        self.status["mmu"]["action"] = "Loading"
+        with self.assertRaises(ServerError) as e:
+            self.call("test", {"slot": 1, "test": "flow", "start": True})
+        self.assertEqual(e.exception.status_code, 409)
 
     def z_status(self, z=-0.05, drift=0.0, refuse=False):
         self.status["save_variables"] = {"variables": {"zoffset": {"z": z}}}

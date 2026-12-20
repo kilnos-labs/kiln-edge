@@ -9,9 +9,18 @@ import re
 
 from . import VERSION, gcode, materials, store
 
+# Happy Hare's printer.mmu fields the plugin reads (gates 0-3 are the IFS's
+# slots 1-4; filament "Loaded": a strand in the nozzle from gate `gate`)
+MMU_FIELDS = ["gate", "filament", "action", "num_gates", "gate_status",
+              "gate_material", "gate_color", "gate_temperature", "gate_vendor",
+              "gate_filament_name", "gate_spool_id"]
+
 STATUS_OBJECTS = {
     "ifs": ["channel", "inserted", "colors", "busy", "connected", "tool_map"],
     "ifs_materials": None,
+    # Happy Hare driving the IFS instead of Kiln's [ifs] (its own status;
+    # printer.ifs and printer.ifs_materials are not there then)
+    "mmu": MMU_FIELDS,
     "ad5x_nozzle": ["size"],
     "print_stats": ["state", "filename"],
     "extruder": ["pressure_advance", "temperature", "target"],
@@ -47,16 +56,54 @@ def parse_api(v):
         return None
 
 
+def engine(status):
+    """Which plugin drives the IFS: "ifs" (Kiln's [ifs] module, also with
+    the afc plugin, which loads through it), "mmu" (Happy Hare, owns_ifs),
+    "" (neither answers)."""
+    status = status or {}
+    if status.get("ifs") is not None:
+        return "ifs"
+    if status.get("mmu") is not None:
+        return "mmu"
+    return ""
+
+
+def loaded_slot(status):
+    """The slot in the nozzle, 1-4; 0 none or not known."""
+    eng = engine(status)
+    if eng == "ifs":
+        return _num(status["ifs"].get("channel"), int)
+    if eng == "mmu":
+        mmu = status["mmu"]
+        gate = _num(mmu.get("gate", -1), int) if mmu.get("gate") is not None else -1
+        if mmu.get("filament") == "Loaded" and 0 <= gate <= 3:
+            return gate + 1
+    return 0
+
+
+def ifs_busy(status):
+    """A load, unload or swap is running."""
+    eng = engine(status)
+    if eng == "ifs":
+        return bool(status["ifs"].get("busy"))
+    if eng == "mmu":
+        return str(status["mmu"].get("action") or "Idle") != "Idle"
+    return False
+
+
 def load_first(status, n, temp):
     """The command that loads slot n before a test starts, or None when it
     is loaded already. Run outside a print, the IFS swap flushes the old
     filament in the purge box whatever the purge mode (nopoop's
     use_trash_on_print 0 or 2 only skips that in a print), so the test
     lines start in the slot's own filament; the user's purge mode is left
-    as it is."""
-    loaded = _num(((status or {}).get("ifs") or {}).get("channel"), int)
-    if loaded == n:
+    as it is. With Happy Hare, its tool change to the slot's gate (GATE=:
+    the gate itself, whatever its tool map says); it heats and homes as
+    it needs (the plugin's _MMU_AUTO_HOME)."""
+    if loaded_slot(status) == n:
         return None
+    if engine(status) == "mmu":
+        return "M104 S%d\nMMU_CHANGE_TOOL GATE=%d" % (int(temp), n - 1)
     return "IFS_SWAP CHANNEL=%d TEMP=%d HOME=1" % (n, int(temp))
 
 
@@ -91,6 +138,8 @@ def slots(status):
     """The four slots as the page and the store use them:
     {1: {n, material, color, temp, bed_temp, vendor, name, filament_id,
     spool_id, inserted, loaded}}."""
+    if engine(status) == "mmu":
+        return _mmu_slots(status)
     mats = ((status.get("ifs_materials") or {}).get("slots") or {})
     ifs = status.get("ifs") or {}
     inserted = ifs.get("inserted") or [0, 0, 0, 0]
@@ -111,6 +160,39 @@ def slots(status):
             "filament_id": str(m.get("filament_id") or ""),
             "spool_id": str(m.get("spool_id") or ""),
             "inserted": bool(inserted[n - 1]) if n - 1 < len(inserted) else False,
+            "loaded": loaded == n,
+        }
+    return out
+
+
+def _mmu_slots(status):
+    """slots() from Happy Hare's gate map (printer.mmu): gates 0-3 are slots
+    1-4. Happy Hare has no Spoolman filament id per gate (only the spool
+    id), so a record is found by vendor and name, else by type; no bed
+    temperature either (0: the family's)."""
+    mmu = status.get("mmu") or {}
+    loaded = loaded_slot(status)
+
+    def at(key, i, default=None):
+        v = mmu.get(key)
+        return v[i] if isinstance(v, (list, tuple)) and i < len(v) else default
+
+    out = {}
+    for n in (1, 2, 3, 4):
+        i = n - 1
+        spool = _num(at("gate_spool_id", i, -1), int)
+        out[n] = {
+            "n": n,
+            "material": str(at("gate_material", i, "") or ""),
+            "color": str(at("gate_color", i, "") or "").lstrip("#"),
+            "temp": _num(at("gate_temperature", i, 0), int),
+            "bed_temp": 0,
+            "vendor": str(at("gate_vendor", i, "") or ""),
+            "name": str(at("gate_filament_name", i, "") or ""),
+            "filament_id": "",
+            "spool_id": str(spool) if spool > 0 else "",
+            # gate_status: -1 not known, 0 empty, 1 / 2 filament there
+            "inserted": _num(at("gate_status", i, -1), int) > 0,
             "loaded": loaded == n,
         }
     return out
@@ -171,7 +253,7 @@ def zoffset_save(status, body, nozzle_mm, record=None, now=None):
         raise ServiceError("A print is running: save the Z offset when it has finished", 409)
     if ps not in ("standby", "complete", "cancelled", "error"):
         raise ServiceError("The printer is not ready (%s): save the Z offset when it is idle" % ps, 409)
-    if (status.get("ifs") or {}).get("busy"):
+    if ifs_busy(status):
         raise ServiceError("The IFS is busy: wait for it to finish", 409)
     wiz = status.get("ad5x_setup") or {}
     if wiz.get("state") in ("running", "waiting_user"):
@@ -232,7 +314,7 @@ def state(status, cfg, records, z_record=None):
         "nozzle": noz,
         "slots": out_slots,
         "printing": is_printing(status),
-        "ifs_busy": bool((status.get("ifs") or {}).get("busy")),
+        "ifs_busy": ifs_busy(status),
         "pressure_advance": (status.get("extruder") or {}).get("pressure_advance"),
         "default_pa": default_pa(cfg),
         "api": "%d.%d" % api if api else None,
@@ -279,7 +361,7 @@ def make_test(status, cfg, body):
                     bed=sl["bed_temp"], values=values,
                     max_temp=_num(ext.get("max_temp"), float) or 300.0,
                     max_velocity=_num(pr.get("max_velocity"), float) or 600.0,
-                    title=title)
+                    title=title, engine=engine(status) or "ifs")
     kw = {}
     if body.get("centre") is not None and test in ("flow", "temperature"):
         kw["centre"] = float(body["centre"])

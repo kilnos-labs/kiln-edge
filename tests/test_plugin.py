@@ -57,7 +57,6 @@ class Files(unittest.TestCase):
         cp = kedge.plugin_cfg()
         self.assertEqual(sorted(cp.sections()), sorted([
             "gcode_macro KILN_EDGE", "gcode_macro _KILN_EDGE_APPLY",
-            "gcode_macro IFS_SWAP", "gcode_macro IFS_LOAD",
             "gcode_macro _KILN_EDGE_Z"]))
         for s in cp.sections():
             self.assertTrue(cp.has_option(s, "description"), s)
@@ -215,6 +214,55 @@ class KilnPluginManager(unittest.TestCase):
             self.assertEqual(rig.mod.warnings, [])
         finally:
             shutil.rmtree(tmp)
+
+    @unittest.skipUnless(os.environ.get("HAPPY_HARE"), "HAPPY_HARE not set")
+    def test_with_happy_hare(self):
+        """Edge and the happy-hare plugin (HAPPY_HARE= a checkout of
+        KilnOS-Plugins/kiln-happy-hare) are both enabled and both load,
+        in either order, with the IFS on Klipper firmware: no conflicts
+        declared on either side, no warning."""
+        tools = os.environ["KILN_TOOLS"]
+        sys.path.insert(0, tools)
+        import plugin_harness as kiln
+        for order in ((NAME, "happy-hare"), ("happy-hare", NAME)):
+            tmp = tempfile.mkdtemp()
+            try:
+                rig = kiln.Rig(tmp)
+                shutil.copytree(kedge.PLUGIN, os.path.join(rig.user, NAME),
+                                ignore=shutil.ignore_patterns("__pycache__", ".git", ".dev"))
+                # Happy Hare's plugin.json and config files: the plugin
+                # manager's decision (owns_ifs, conflicts); its Klipper
+                # modules need a real Klipper and are left out
+                hh = os.path.join(rig.user, "happy-hare")
+                os.makedirs(hh)
+                for fn in ("plugin.json", "plugin.cfg", "mmu-flashforge-ifs.cfg"):
+                    shutil.copy(os.path.join(os.environ["HAPPY_HARE"], fn), hh)
+                with open(os.path.join(hh, "plugin.json")) as f:
+                    self.assertTrue(json.load(f).get("owns_ifs"))
+                m = meta()
+                with open(os.path.join(tmp, "catalog.json"), "w") as f:
+                    json.dump({"plugins": [{
+                        "name": NAME, "title": "Kiln Edge", "description": m["description"],
+                        "url": "https://github.com/djvalic/kiln-edge.git",
+                        "requires_os": m["requires_os"], "components": ["kiln_edge"]}]}, f)
+                open(rig.flag, "w").close()   # the IFS answered as Klipper
+                # the first start with the IFS on Klipper links its pins and
+                # asks for a RESTART (as on the printer); the next one runs
+                try:
+                    rig.start()
+                except kiln.ConfigError as e:
+                    self.assertIn("RESTART", str(e))
+                rig.start()
+                for name in order:
+                    res = rig.gc("ENABLE_PLUGIN", NAME=name, ROOT="1", RESTART="0")
+                    self.assertEqual(res, "ok", (order, name, res))
+                    rig.root_answer("ok")
+                rig.start()
+                self.assertIn(NAME, rig.mod.active, order)
+                self.assertIn("happy-hare", rig.mod.active, order)
+                self.assertEqual(rig.mod.warnings, [], order)
+            finally:
+                shutil.rmtree(tmp)
 
 
 if __name__ == "__main__":

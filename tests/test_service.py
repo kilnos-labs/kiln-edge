@@ -57,6 +57,96 @@ class Slots(unittest.TestCase):
         self.assertEqual(sv.nozzle({}), 0.4)
 
 
+# Happy Hare driving the IFS: no printer.ifs / ifs_materials, its gate map
+HH_STATUS = {k: v for k, v in STATUS.items() if k not in ("ifs", "ifs_materials")}
+HH_STATUS["mmu"] = {
+    "gate": 1, "filament": "Loaded", "action": "Idle", "num_gates": 4,
+    "gate_status": [1, 2, 0, -1],
+    "gate_material": ["PLA", "PETG", "", "TPU"],
+    "gate_color": ["ff0000", "#00ff00", "", "blue"],
+    "gate_temperature": [215, 240, 200, 225],
+    "gate_vendor": ["", "Acme", "", ""],
+    "gate_filament_name": ["", "Clear", "", ""],
+    "gate_spool_id": [-1, 40, -1, 7]}
+
+
+class HappyHare(unittest.TestCase):
+    def status(self, **mmu):
+        import copy
+        st = copy.deepcopy(HH_STATUS)
+        st["mmu"].update(mmu)
+        return st
+
+    def test_engine(self):
+        self.assertEqual(sv.engine(STATUS), "ifs")
+        self.assertEqual(sv.engine(HH_STATUS), "mmu")
+        self.assertEqual(sv.engine({}), "")
+        # both there (never on a printer): Kiln's IFS wins
+        self.assertEqual(sv.engine(dict(STATUS, mmu=HH_STATUS["mmu"])), "ifs")
+
+    def test_loaded_slot(self):
+        self.assertEqual(sv.loaded_slot(STATUS), 2)
+        self.assertEqual(sv.loaded_slot(HH_STATUS), 2)
+        self.assertEqual(sv.loaded_slot(self.status(gate=0)), 1)
+        for gate, fil in ((1, "Unloaded"), (1, "Unknown"), (-1, "Loaded"),
+                          (-2, "Loaded"), (4, "Loaded"), (None, "Loaded")):
+            self.assertEqual(sv.loaded_slot(self.status(gate=gate, filament=fil)), 0,
+                             (gate, fil))
+        self.assertEqual(sv.loaded_slot({}), 0)
+
+    def test_slots(self):
+        sl = sv.slots(HH_STATUS)
+        self.assertEqual([sl[n]["material"] for n in (1, 2, 3, 4)], ["PLA", "PETG", "", "TPU"])
+        self.assertEqual(sl[2]["color"], "00ff00")
+        self.assertEqual((sl[2]["vendor"], sl[2]["name"], sl[2]["spool_id"]),
+                         ("Acme", "Clear", "40"))
+        self.assertEqual(sl[1]["spool_id"], "")
+        self.assertEqual(sl[2]["filament_id"], "")
+        self.assertEqual(sl[1]["temp"], 215)
+        self.assertEqual([sl[n]["inserted"] for n in (1, 2, 3, 4)], [True, True, False, False])
+        self.assertEqual([sl[n]["loaded"] for n in (1, 2, 3, 4)], [False, True, False, False])
+        # a short or missing list: empty slots, no error
+        st = self.status(gate_material=["PLA"], gate_color=None)
+        self.assertEqual(sv.slots(st)[4]["material"], "")
+
+    def test_saved_result_found(self):
+        # a record saved under brand and name (or type) is found for the gate
+        self.assertEqual(store.keys_for(sv.slots(HH_STATUS)[2]),
+                         ["name:acme|clear|petg", "type:PETG"])
+
+    def test_busy(self):
+        self.assertFalse(sv.ifs_busy(HH_STATUS))
+        self.assertTrue(sv.ifs_busy(self.status(action="Loading")))
+        self.assertTrue(sv.ifs_busy(dict(STATUS, ifs=dict(STATUS["ifs"], busy=True))))
+        self.assertFalse(sv.ifs_busy({}))
+        self.assertTrue(sv.state(self.status(action="Purging"), CFG, {})["ifs_busy"])
+
+    def test_load_first(self):
+        self.assertIsNone(sv.load_first(HH_STATUS, 2, 240))
+        # the gate itself (GATE=, not the tool map), heated first
+        self.assertEqual(sv.load_first(HH_STATUS, 4, 225), "M104 S225\nMMU_CHANGE_TOOL GATE=3")
+        self.assertEqual(sv.load_first(self.status(filament="Unloaded"), 2, 240),
+                         "M104 S240\nMMU_CHANGE_TOOL GATE=1")
+
+    def test_test_print_header(self):
+        _, text, _ = sv.make_test(HH_STATUS, CFG, {"slot": 2, "test": "flow"})
+        head = text.split("\n")[:6]
+        self.assertNotIn("IFS_MAP_TOOL", text)
+        start = [ln for ln in head if ln.startswith("PRINT_START")]
+        self.assertEqual(len(start), 1)
+        self.assertTrue(start[0].endswith(" EXTRUDER=240"), start[0])
+        self.assertIn("_KILN_EDGE_APPLY CHANNEL=2", text)
+        # Kiln's IFS: as before
+        _, text, _ = sv.make_test(STATUS, CFG, {"slot": 2, "test": "flow"})
+        self.assertIn("IFS_MAP_TOOL TOOL=0 SLOT=2\nPRINT_START BED=", text)
+        self.assertIn("EXTRUDER=240 TOOL=0", text)
+
+    def test_status_objects(self):
+        self.assertEqual(sv.STATUS_OBJECTS["mmu"], sv.MMU_FIELDS)
+        for f in ("gate", "filament", "action", "gate_material", "gate_status"):
+            self.assertIn(f, sv.MMU_FIELDS)
+
+
 class State(unittest.TestCase):
     def test_state(self):
         recs = {"type:PLA": store.merge(None, {"material": "PLA"}, 0.4, {"pa": 0.03}, [])}
