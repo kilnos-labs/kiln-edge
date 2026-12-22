@@ -1,7 +1,8 @@
 # kiln-edge: Moonraker component. Serves the tuning page and its API, keeps
 # the results (database namespace kiln_edge), hands each slot's pressure
-# advance to Klipper (_KILN_EDGE_APPLY's pa1-pa4) and adds the Mainsail
-# menu entry.
+# advance and retraction to Klipper (_KILN_EDGE_APPLY's pa1-pa4 and
+# retract1-retract4) and adds the Mainsail menu entry and HelixScreen's
+# slot menu line (screen.py).
 #
 # Kiln OS plugin (plugin API 1.14): Moonraker loads this component from the
 # plugin's moonraker/components while the plugin is enabled (the plugin's
@@ -28,13 +29,17 @@
 #                                          becomes the saved one (idle
 #                                          only, inside SET_GCODE_OFFSET's
 #                                          range); kept in kiln_edge_printer
+#   POST /server/kiln_edge/retraction     {on: bool}: the switch "Set the
+#                                          retraction too" (G10/G11's
+#                                          length per filament; default off)
 #   GET  /server/kiln_edge/records        every saved record
 #   POST /server/kiln_edge/forget         {key}: delete one record
 # Remote method kiln_edge_link (the KILN_EDGE macro): the page's link.
 # Events: when Klipper is ready and whenever a slot's filament or the
-# loaded slot changes, pa1-pa4 are brought up to date; every change of the
-# loaded slot (any load, swap or auto-refill) and every print start gets
-# the loaded slot's pressure advance (_KILN_EDGE_APPLY). The loaded slot
+# loaded slot changes, the macro's values are brought up to date; every
+# change of the loaded slot (any load, swap or auto-refill) and every print
+# start gets the loaded slot's pressure advance and, switched on, its
+# retraction (_KILN_EDGE_APPLY). The loaded slot
 # is Kiln's IFS's (printer.ifs channel) or, with Happy Hare driving the
 # IFS, its gate (printer.mmu). No IFS command is wrapped, so the plugin
 # works whichever plugin drives the IFS.
@@ -60,14 +65,14 @@ _py = os.path.join(PLUGIN_DIR, "python")
 if _py not in sys.path:
     sys.path.append(_py)
 
-from kiln_edge_lib import VERSION, navi, service, store  # noqa: E402
+from kiln_edge_lib import VERSION, navi, screen, service, store  # noqa: E402
 from kiln_edge_lib.fileio import write_atomic  # noqa: E402
 
 WEB = {"ui": ("index.html", "text/html; charset=utf-8"),
        "app.js": ("app.js", "application/javascript; charset=utf-8"),
        "art.js": ("art.js", "application/javascript; charset=utf-8"),
        "style.css": ("style.css", "text/css; charset=utf-8")}
-CFG_KEYS = ("extruder", "printer", "heater_bed")
+CFG_KEYS = ("extruder", "printer", "heater_bed", "firmware_retraction")
 HELIX_NS, HELIX_KEY = "helix-screen", "pressure_advance"
 WEBSLICER_NS, WEBSLICER_KEY = "webslicer", "tune"
 IDLE = ("standby", "complete", "cancelled", "error")
@@ -77,6 +82,7 @@ class KilnEdge:
     def __init__(self, config: ConfigHelper) -> None:
         self.server = config.get_server()
         self.menu = config.getboolean("mainsail_menu", True)
+        self.screen = config.getboolean("screen_menu", True)
         fm = self.server.lookup_component("file_manager")
         self.config_dir = fm.get_directory("config")
         self.gcodes_dir = fm.get_directory("gcodes")
@@ -92,6 +98,7 @@ class KilnEdge:
                                   ("test", ["POST"], self._test),
                                   ("save", ["POST"], self._save),
                                   ("zoffset", ["POST"], self._zoffset),
+                                  ("retraction", ["POST"], self._retraction),
                                   ("orca", ["GET"], self._orca),
                                   ("records", ["GET"], self._records),
                                   ("forget", ["POST"], self._forget)):
@@ -105,14 +112,22 @@ class KilnEdge:
                 logging.info("kiln_edge: Mainsail menu %s", navi.add(self.config_dir))
             except OSError as e:
                 logging.info("kiln_edge: Mainsail menu: %s", e)
+        try:
+            done = screen.add(PLUGIN_DIR, self.config_dir) if self.screen \
+                else screen.remove(PLUGIN_DIR, self.config_dir)
+            logging.info("kiln_edge: HelixScreen slot menu line %s", done)
+        except OSError as e:
+            logging.info("kiln_edge: HelixScreen slot menu line: %s", e)
 
     async def close(self) -> None:
         try:
             if navi.plugin_enabled(self.config_dir, PLUGIN_NAME) is False:
                 logging.info("kiln_edge: plugin off, Mainsail menu %s",
                              navi.remove(self.config_dir))
+                logging.info("kiln_edge: plugin off, HelixScreen slot menu line %s",
+                             screen.remove(PLUGIN_DIR, self.config_dir))
         except OSError:
-            logging.exception("kiln_edge: Mainsail menu")
+            logging.exception("kiln_edge: menu entries")
 
     # --- helpers -------------------------------------------------------
     def _web_handler(self, name: str):
@@ -157,7 +172,7 @@ class KilnEdge:
             # one that isn't there
             st = await kapis.subscribe_objects(
                 {"ifs": ["channel"], "ifs_materials": None, "ad5x_nozzle": ["size"],
-                 "mmu": service.MMU_FIELDS, "print_stats": ["state"]},
+                 "mmu": service.MMU_FIELDS, "print_stats": ["state", "filename"]},
                 self._on_update)
         except Exception:
             logging.exception("kiln_edge: subscribe")
@@ -168,6 +183,7 @@ class KilnEdge:
     async def _on_update(self, status: Dict[str, Any], eventtime: float) -> None:
         before = service.loaded_slot(self.last_status)
         was = (self.last_status.get("print_stats") or {}).get("state")
+        was_test = service.is_test_print(self.last_status)
         for k, v in status.items():
             cur = dict(self.last_status.get(k) or {})
             cur.update(v)
@@ -178,28 +194,53 @@ class KilnEdge:
         # last print may have left another value)
         apply_now = service.loaded_slot(self.last_status) != before
         now = (self.last_status.get("print_stats") or {}).get("state")
-        if now == "printing" and was not in ("printing", "paused"):
+        start = now == "printing" and was not in ("printing", "paused")
+        # A test print over, also cancelled: what it tried out goes
+        test_over = was_test and not service.is_printing(self.last_status)
+        if start or test_over:
             apply_now = True
+        elif now == "printing" and was == "paused" and not apply_now:
+            await self._resumed()
         if apply_now or "ifs_materials" in status or "ad5x_nozzle" in status \
                 or "mmu" in status:
-            await self.sync(apply_now=apply_now)
+            await self.sync(apply_now=apply_now, reset=start or test_over)
 
-    async def sync(self, apply_now: bool = False) -> None:
-        """pa1-pa4 from the saved records; with apply_now, the loaded
-        slot's pressure advance is set too. Sent while a swap runs, it
-        waits for the swap's end (Klipper's G-code queue), then runs before
-        the print's next line."""
+    async def _resumed(self) -> None:
+        """The print goes on: the retraction of a slot loaded in the pause
+        while the nozzle was cold (_KILN_EDGE_RETRACT leaves it then). Not
+        the pressure advance (PA=0): that one was set in the pause."""
+        async with self.lock:
+            try:
+                if await self._retraction_on() and not service.is_test_print(self.last_status):
+                    await self._gcode("_KILN_EDGE_APPLY PA=0")
+            except Exception:
+                logging.exception("kiln_edge: retraction at the resume")
+
+    async def _retraction_on(self) -> bool:
+        rec = await self._db().get_item(store.PRINTER_NAMESPACE, store.RETRACTION_KEY, None)
+        return bool(rec.get("on")) if isinstance(rec, dict) else False
+
+    async def sync(self, apply_now: bool = False, reset: bool = False) -> None:
+        """The macro's values from the saved records; with apply_now, the
+        loaded slot's pressure advance and retraction are set too. Sent
+        while a swap runs, it waits for the swap's end (Klipper's G-code
+        queue), then runs between two lines of the print. reset: a print
+        starts or a test print is over, a retraction set by hand is no
+        longer kept."""
         async with self.lock:
             try:
                 st = await self._status()
                 recs = await self._records()
                 slots = service.slots(st)
-                pa = store.slot_pa(recs, slots, service.nozzle(st, self.cfg))
+                noz = service.nozzle(st, self.cfg)
+                pa = store.slot_values(recs, slots, noz, "pa")
+                retract = store.slot_values(recs, slots, noz, "retract")
                 macro = st.get("gcode_macro _KILN_EDGE_APPLY")
                 if macro is None:
                     return   # Klipper hasn't loaded plugin.cfg (restart pending)
-                lines = service.apply_lines(pa, macro)
+                lines = service.apply_lines(pa, macro, retract, await self._retraction_on())
                 ch = service.loaded_slot(st)
+                end = " RESET=1" if reset else ""
                 if apply_now and service.is_test_print(st):
                     # a test print sets pressure advance itself, line by
                     # line: a value sent from here could land between them
@@ -209,19 +250,19 @@ class KilnEdge:
                         # Happy Hare shows the next gate during a tool
                         # change: the macro reads printer.mmu when it runs
                         # (after the change), not the gate seen now
-                        lines.append("_KILN_EDGE_APPLY")
+                        lines.append("_KILN_EDGE_APPLY" + end)
                     else:
-                        lines.append("_KILN_EDGE_APPLY CHANNEL=%d" % ch)
+                        lines.append("_KILN_EDGE_APPLY CHANNEL=%d%s" % (ch, end))
                 if lines:
                     await self._gcode("\n".join(lines))
             except Exception:
-                logging.exception("kiln_edge: pressure advance sync")
+                logging.exception("kiln_edge: sync")
 
     # --- API -----------------------------------------------------------
     async def _state(self, web_request: WebRequest) -> Dict[str, Any]:
         st = await self._status()
         return service.state(st, self.cfg, await self._records(),
-                             await self._z_record())
+                             await self._z_record(), await self._retraction_on())
 
     async def _plan(self, web_request: WebRequest) -> Dict[str, Any]:
         st = await self._status()
@@ -239,7 +280,8 @@ class KilnEdge:
         if service.is_printing(st):
             raise self.server.error("A print is running: finish or cancel it first", 409)
         try:
-            fname, text, layout = service.make_test(st, self.cfg, body)
+            fname, text, layout = service.make_test(
+                st, self.cfg, body, await self._retraction_on())
         except (service.ServiceError, store.StoreError) as e:
             raise self.server.error(str(e), 400)
         path = os.path.join(self.gcodes_dir, fname)
@@ -314,6 +356,23 @@ class KilnEdge:
                     % ("nothing" if after is None else "%.3f mm" % after), 500)
             await self._db().insert_item(store.PRINTER_NAMESPACE, store.Z_KEY, rec)
         return {"z": new, "before": rec["last"]["before"], "delta": rec["last"]["delta"]}
+
+    async def _retraction(self, web_request: WebRequest) -> Dict[str, Any]:
+        on = web_request.get_args().get("on")
+        if not isinstance(on, bool):
+            raise self.server.error("on must be true or false", 400)
+        st = await self._status()
+        if on and st.get("firmware_retraction") is None:
+            raise self.server.error("Klipper has no [firmware_retraction] on this printer", 400)
+        if on and "retraction" not in (st.get("gcode_macro _KILN_EDGE_APPLY") or {}):
+            raise self.server.error("Restart Klipper first: it still runs the older Kiln Edge", 409)
+        await self._db().insert_item(store.PRINTER_NAMESPACE, store.RETRACTION_KEY, {"on": on})
+        await self.sync()
+        if not service.is_test_print(st):
+            # also with no slot loaded: switched off, the macro puts the
+            # printer's own length back
+            await self._gcode("_KILN_EDGE_APPLY PA=0")
+        return service.retraction_state(await self._status(), self.cfg, on)
 
     async def _orca(self, web_request: WebRequest) -> Dict[str, Any]:
         st = await self._status()

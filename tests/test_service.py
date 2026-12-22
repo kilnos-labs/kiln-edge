@@ -216,6 +216,30 @@ class Apply(unittest.TestCase):
             "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=pa2 VALUE=-1"])
         self.assertEqual(sv.apply_lines({1: 0.035, 2: 0.05}, cur), [])
 
+    def test_apply_lines_retraction(self):
+        cur = {"pa1": -1, "pa2": -1, "pa3": -1, "pa4": -1, "retract1": -1, "retract2": 0.5,
+               "retract3": -1, "retract4": -1, "retraction": 0}
+        none = dict.fromkeys((1, 2, 3, 4))
+        self.assertEqual(sv.apply_lines(none, cur, {1: 0.35, 2: None}, True), [
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=retract1 VALUE=0.3500",
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=retract2 VALUE=-1",
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=retraction VALUE=1"])
+        # Klipper not restarted since the update: only what its macro has
+        old = {k: v for k, v in cur.items() if k.startswith("pa")}
+        self.assertEqual(sv.apply_lines(none, old, {1: 0.35}, True), [])
+
+    def test_retraction_state(self):
+        cfg = {"firmware_retraction": {"retract_length": 0.7, "retract_speed": 35}}
+        st = {"firmware_retraction": {"retract_length": 0.35}, "print_stats": {"state": "printing"},
+              "gcode_macro _KILN_EDGE_RETRACT": {"last": 0.7, "held": 1}}
+        self.assertEqual(sv.retraction_state(st, cfg, True), {
+            "available": True, "on": True, "live": 0.35, "configured": 0.7, "speed": 35,
+            "by_hand": True})
+        self.assertFalse(sv.retraction_state(st, cfg, False)["on"])
+        # no [firmware_retraction]: never on
+        self.assertEqual(sv.retraction_state({}, {}, True)["on"], False)
+        self.assertEqual(sv.retraction_state({}, {}, True)["available"], False)
+
     def test_printing(self):
         self.assertFalse(sv.is_printing(STATUS))
         self.assertTrue(sv.is_printing({"print_stats": {"state": "paused"}}))

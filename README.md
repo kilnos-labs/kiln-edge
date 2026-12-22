@@ -9,6 +9,9 @@ filament.
 - **Pressure advance** is set by the printer itself whenever that filament
   is loaded: on a tool change, at the start of a print, or when you load it
   from the screen.
+- **Retraction** can be set by the printer in the same way, for files
+  sliced with "Use firmware retraction" ("Retraction: the printer's or the
+  slicer's" below). That is off until you switch it on.
 - **The first layer (Z offset)** belongs to the printer: the test saves
   the Z offset every print starts with.
 - **Flow, temperature, retraction and max volumetric speed** belong in the
@@ -33,8 +36,9 @@ component.
    **Full** (all six, the first layer first).
 5. For each test: read what to look for, press **Print this test**, check
    the temperatures in the confirm box, and start it. When it is done and
-   cool, tap the best one on the drawing (or type the value), then go on.
-   You can skip a test, and for flow print a finer pass around your pick.
+   cool, tap the best one on the drawing (or type the value, also one
+   between two), then go on. You can skip a test, and for flow and
+   retraction print a finer pass around your pick.
 6. Press **Save for this filament**.
 
 The first layer test also runs on its own: the **First layer (Z offset)**
@@ -56,7 +60,7 @@ confirm on the page, and never while a print is running.
 | Temperature | Two hollow pillars on a base, 5 °C cooler every 5 mm band, hottest at the bottom | The band with sharp corners, no strings or sagging, and layers that hold |
 | Pressure advance | Lines that go slow, fast, slow, each with a higher value, in a frame; every fifth line has a mark | The line that stays the same width all along |
 | Flow | Nine small squares, about 1 mm tall, each with a little more filament (90-110 %, then a finer pass of 0.5 % steps around your pick) | The smoothest top: no gaps, no ridges |
-| Retraction | Two pillars, a longer retraction every 4 mm band, no Z hop | The lowest band with a clean gap between the pillars |
+| Retraction | Two pillars, a longer retraction every 4 mm band (0.2 mm steps, then a finer pass of 0.05 mm steps around your pick), no Z hop | The lowest band with a clean gap between the pillars |
 | Max volumetric speed | One thick wall, faster every 3 mm band | The band below the first rough or gappy one |
 
 The first layer squares are printed on top of the Z offset the print
@@ -79,6 +83,68 @@ finds the bed with the probe, so the offset is only a small correction.
 Every test is printed at the values found so far: the chosen temperature,
 the pressure advance, and below 80 % of the max volumetric speed once
 that is known.
+
+The retraction test retracts the way your prints will: with the printer's
+own G10/G11 at each band's length when Kiln Edge sets the retraction
+("Set the retraction too"), else with the moves in the file, as slicers
+write them. The retraction speeds differ: G10/G11 use
+`[firmware_retraction]` `retract_speed` and `unretract_speed` (35 mm/s on
+the AD5X), the moves in the file 35 mm/s, 20 mm/s for TPU.
+
+## Retraction: the printer's or the slicer's
+
+Which retraction a print uses is decided when it is sliced:
+
+- **As usual**, the slicer writes its own retraction moves into the file.
+  The printer can't change them. The tuned value belongs in the slicer's
+  filament profile (the OrcaSlicer profile Kiln Edge makes has it).
+- With **Use firmware retraction**, the file has only G10 (retract) and G11
+  (back), and the printer uses its own length. Switch on **Set the
+  retraction too, whenever a filament is loaded** on the page, and that
+  length is the one tuned for the loaded filament.
+
+In OrcaSlicer: **Printer settings > Basic information > Advanced > Use
+firmware retraction** (with Orca's Advanced settings shown). If it asks
+about "Retract before wipe", answer Yes: Orca switches wiping off, which
+it can't do with firmware retraction. Set it once in the printer profile; a
+filament profile can't switch it on. Slice the file again.
+
+With the switch on:
+
+- The length is set at the same moments as the pressure advance: a slot
+  change, a print start, an auto-refill, a load from the screen. A filament
+  with nothing saved gets the printer's configured length
+  (`[firmware_retraction]` `retract_length`: 0.7 mm on the AD5X, or yours
+  from `local.cfg`), never the last filament's.
+- A length somebody else sets during a print is kept to the end of that
+  print, colour changes included: the screen's Settings > Printing >
+  Retraction Settings, `SET_RETRACTION` in the console or in the file. The
+  console says so once. The next print start, or loading a filament with no
+  print running, sets the saved one again. A length set before a print is
+  replaced at its start.
+- Only the length is set. The two speeds and `unretract_extra_length` stay
+  what the printer or you set.
+- In files with the slicer's own retraction it does nothing useful and no
+  harm: a colour change to a filament with another length makes one extra
+  retraction and back.
+
+It is off by default, for new and existing users: a retraction saved
+earlier was tuned for the slicer, and a file with firmware retraction would
+suddenly print with another length than before. Switched off again, the
+printer's configured length is put back.
+
+**How it changes the length in the middle of a print.** `SET_RETRACTION`
+makes Klipper forget that the filament is retracted, and Klipper's status
+doesn't say whether it is. OrcaSlicer writes a colour change as G10, `T1`,
+a travel, G11: a plain `SET_RETRACTION` after the `T1` makes that G11 do
+nothing, and the print goes on short of filament. So
+`_KILN_EDGE_RETRACT` sends a G10 first and looks at the extruder: Klipper
+moves it only when the filament was not retracted. If it moved, G11 and the
+new length. If not, the new length, a G10 with it, and the old length
+forward: the filament is then exactly the new length back, Klipper knows it
+is retracted, and the file's G11 brings it all back. The filament is never
+pushed out past where the print left it (only an `unretract_extra_length`
+of yours is, for a moment).
 
 ## Express and full, by material
 
@@ -129,9 +195,14 @@ that this README matches it.
   Klipper's G-code queue until it ends, so the value is set right after
   it, before the print's next line. A slot with nothing saved gets the
   printer's own `[extruder] pressure_advance`.
+- **Retraction in Klipper** (when switched on): the same macro holds a
+  length for each slot and sets it at the same moments. The switch is kept
+  in namespace `kiln_edge_printer`, key `retraction`.
 - **HelixScreen**: the pressure advance is also written to HelixScreen's
-  own store (`helix-screen` / `pressure_advance`), so the screen shows the
-  last calibration. Other entries there are kept.
+  own store (`helix-screen` / `pressure_advance`), where other programs
+  can read the latest results. HelixScreen itself (1.2.0-beta.1) only adds
+  its own results to it and doesn't show it. Other entries there are kept.
+  What it can show is a line in a slot's menu ("On the screen" below).
 - **Kiln Fire** (when installed and the box is ticked): flow for the
   material type, retraction and max volumetric speed for the nozzle size,
   in Kiln Fire's `webslicer` / `tune` record. Everything else there is
@@ -141,8 +212,11 @@ that this README matches it.
   temperature, flow ratio, retraction and max volumetric speed, on top of
   Orca's own generic filament for the material (`Generic PLA @System`,
   `Generic PETG @System`, ...), which gives everything else. Import it
-  with File, Import, Import Configs. Pressure advance stays off in it,
-  since the printer sets it itself. The test prints lay their lines as
+  with File, Import, Import Configs. Its retraction is the tuned one, right
+  for files with the slicer's own retraction; with "Use firmware
+  retraction" on, Orca ignores it and the printer sets the same length. The
+  profile can't switch that on, it is in the printer profile. Pressure
+  advance stays off in it, since the printer sets it itself. The test prints lay their lines as
   Orca does (line spacing, volumetric speed), so a flow of 100 % on a
   tile is 100 % in Orca.
 
@@ -156,18 +230,40 @@ that this README matches it.
 The **Saved filaments** list on the page shows every record, and can
 forget one.
 
+## On the screen
+
+HelixScreen 1.2 (beta 1 or newer) can show what the printer sets for a
+slot: hold a filament slot, and its menu has a greyed line "Tuned values"
+with, for example, "Retraction 0.35 mm, PA 0.042" under it. It is a small
+HelixScreen plugin that Kiln Edge copies into the config folder
+(`helixscreen/plugins/kiln-edge/`), so it needs no root and no change to
+Kiln OS. HelixScreen never switches a plugin on by itself: do that once in
+its own **Settings > Plugins > Kiln Edge** (not Kiln's plugin list). It
+only reads and asks for no permissions. The retraction is shown only while
+"Set the retraction too" is on.
+
+`screen_menu: False` in a `[kiln_edge]` section of your `moonraker.conf`
+leaves it out. It goes with Kiln Edge when that is switched off.
+
 ## Klipper side
 
 `plugin.cfg` adds:
 
 - `KILN_EDGE`: prints the page's link in the console.
-- `_KILN_EDGE_APPLY [CHANNEL=<1-4>]`: sets the saved pressure advance for a
-  slot (default: the loaded one). Variables `pa1` to `pa4` (`-1`: nothing
-  saved).
+- `_KILN_EDGE_APPLY [CHANNEL=<1-4>] [PA=0] [RESET=1]`: sets the saved
+  pressure advance and, switched on, the retraction for a slot (default:
+  the loaded one). `PA=0`: only the retraction. `RESET=1` (a print start):
+  a retraction set by hand is no longer kept. Variables `pa1` to `pa4` and
+  `retract1` to `retract4` (`-1`: nothing saved), `retraction` (1: on).
+- `_KILN_EDGE_RETRACT`, `_KILN_EDGE_RETRACT_SET`: its two steps for the
+  retraction ("How it changes the length" above). Variables `last` (the
+  length Kiln Edge set last, `-1` none) and `held` (1: set by hand in this
+  print).
 - `_KILN_EDGE_Z RECORD=1` / `DELTA=<mm>`: the first layer test. RECORD
   keeps the live Z offset (variable `base`), DELTA sets `base + DELTA`
   with `SET_GCODE_OFFSET Z= MOVE=0`.
-No IFS command is wrapped or replaced (up to 0.2.1 `IFS_SWAP` and
+
+No IFS command, G10 or G11 is wrapped or replaced (up to 0.2.1 `IFS_SWAP` and
 `IFS_LOAD` were, and Klipper stopped at start with the Happy Hare plugin
 on).
 
@@ -197,14 +293,16 @@ The page uses these (Moonraker's usual auth applies):
 | `POST /server/kiln_edge/test` | Makes a test print (`{slot, test, values, centre, range, start}`); `start: true` starts it when idle |
 | `POST /server/kiln_edge/save` | Saves results for the slot's filament (`{slot, values, tests, webslicer}`) |
 | `POST /server/kiln_edge/zoffset` | The first layer pick: the saved Z offset plus `delta` becomes the saved one (`{delta, tile, layer_height}`; idle only, `delta` within ±0.2 mm, the result inside `SET_GCODE_OFFSET`'s range) |
+| `POST /server/kiln_edge/retraction` | "Set the retraction too" on or off (`{on: true\|false}`) |
 | `GET /server/kiln_edge/orca?slot=` | The slot's OrcaSlicer profile |
 | `GET /server/kiln_edge/records` | Every saved record |
 | `POST /server/kiln_edge/forget` | Deletes one record (`{key}`) |
 
 ## Switching it off
 
-`DISABLE_PLUGIN NAME=edge`. The Mainsail menu entry goes (root script
-`root/uninstall.sh`). The saved results stay in Moonraker's database for
+`DISABLE_PLUGIN NAME=edge`. The Mainsail menu entry and the HelixScreen
+line go (root script `root/uninstall.sh`); with the next Klipper start the
+retraction is the printer's configured one. The saved results stay in Moonraker's database for
 the next time.
 
 ## Tests
@@ -222,7 +320,11 @@ with Happy Hare's IFS macros: it needs `KLIPPY=<klipper>/klippy`,
 `KLIPPY_PYTHON=` (a Python with greenlet, cffi and jinja2),
 `KLIPPY_DICT=` (an MCU data dictionary, e.g. kiln-os
 `klipper/mcu-dicts/<FLASHED>/mainboard.dict`) and `HAPPY_HARE=`; without
-them it is skipped.
+them it is skipped. `tests/test_retraction_klippy.py` prints files with
+firmware retraction on Klipper and checks the filament's position at every
+extrusion (the same variables without `HAPPY_HARE`; with `KILN_HOST=` and
+`KILN_CONFIG_DUMP=` on kiln-host too). `tests/test_screen.py` runs the
+screen's line with `LUA=<a Lua 5.4 interpreter>`.
 
 ## Licence
 

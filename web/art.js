@@ -225,7 +225,7 @@
                   how: 'Look at the top of each square with a light from the side. Pick the smoothest one: no gaps between lines, no raised ridges. Tile 1 is the front left one (a short line in front of it).'},
     retraction: {print: function () { return towerPrint('two pillars, a longer retraction every band'); },
                   look: retractExamples,
-                  how: 'Pick the lowest band where the gap between the pillars is clean. More retraction than needed only slows the print.'},
+                  how: 'Pick the lowest band where the gap between the pillars is clean. If the last clean one is hard to tell from the next, type a value between two bands, or print the finer pass (0.05 mm steps). More retraction than needed only slows the print.'},
     max_flow: {print: function () { return towerPrint('one thin wall, faster every band'); },
                   look: maxFlowExamples,
                   how: 'Find the first band where the wall gets rough, gappy or thin, and pick the one below it.'}

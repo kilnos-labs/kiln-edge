@@ -20,7 +20,8 @@
 # Also written, so the rest of the printer uses the results:
 # - HelixScreen's pressure advance store (namespace "helix-screen", key
 #   "pressure_advance", the shape its docs give: last, extruders, filaments
-#   by Spoolman filament id)
+#   by Spoolman filament id; HelixScreen adds its own results to it, for
+#   other programs to read, and doesn't show it)
 # - Kiln Fire's tune (namespace "webslicer", key "tune": flow per material
 #   type, retraction and max flow per nozzle), when the page asks for it
 # and an OrcaSlicer filament profile to download.
@@ -38,8 +39,11 @@ NAMESPACE = "kiln_edge"
 #   "first_layer"  {"last": {z, before, before_source, delta, tile, nozzle,
 #                  layer_height, updated, by}, "history": [the last 10,
 #                  newest first]}: the Z offsets the first layer test saved
+#   "retraction"   {"on": bool}: the page's switch "Set the retraction too"
+#                  (no record: off)
 PRINTER_NAMESPACE = "kiln_edge_printer"
 Z_KEY = "first_layer"
+RETRACTION_KEY = "retraction"
 VALUE_KEYS = ("pa", "flow", "temp", "retract", "max_flow")
 LIMITS = {"pa": (0.0, 1.0), "flow": (0.5, 1.5), "temp": (150, 350),
           "retract": (0.0, 10.0), "max_flow": (0.5, 60.0)}
@@ -144,13 +148,13 @@ def lookup(records, slot, nozzle):
     return None, {}
 
 
-def slot_pa(records, slots, nozzle):
-    """{1: K or None, ...} for the four slots."""
+def slot_values(records, slots, nozzle, value):
+    """{1: the saved value ("pa", "retract") or None, ...} for the slots."""
     out = {}
     for n in (1, 2, 3, 4):
         s = slots.get(n) or {}
         _, v = lookup(records, s, nozzle) if (s.get("material") or s.get("type")) else (None, {})
-        out[n] = v.get("pa")
+        out[n] = v.get(value)
     return out
 
 

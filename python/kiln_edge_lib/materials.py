@@ -111,6 +111,11 @@ FLOW_COARSE = (90.0, 110.0, 2.5)
 FLOW_FINE_SPAN = 2.0
 FLOW_FINE_STEP = 0.5
 
+# Retraction towers: the finer pass around a pick (mm); the family's own
+# sweep above is the coarse one.
+RETRACT_FINE_SPAN = 0.2
+RETRACT_FINE_STEP = 0.05
+
 TEMP_STEP = 5
 
 

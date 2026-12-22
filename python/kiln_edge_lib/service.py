@@ -26,6 +26,9 @@ STATUS_OBJECTS = {
     "extruder": ["pressure_advance", "temperature", "target"],
     "ad5x_plugins": ["enabled", "api_version", "host"],
     "gcode_macro _KILN_EDGE_APPLY": None,
+    # G10/G11's length now, and whether it was set by hand in this print
+    "firmware_retraction": ["retract_length"],
+    "gcode_macro _KILN_EDGE_RETRACT": ["last", "held"],
     # the Z offset (first layer test): Kiln's saved one, its fallback, the
     # range Kiln's SET_GCODE_OFFSET accepts, the drift a print start added
     "save_variables": ["variables"],
@@ -293,7 +296,20 @@ def default_pa(cfg):
         return 0.0
 
 
-def state(status, cfg, records, z_record=None):
+def retraction_state(status, cfg, on):
+    """The page's Retraction card. available: Klipper has
+    [firmware_retraction] (G10/G11); live and configured: mm; by_hand: set
+    by someone else in this print, kept until the next one."""
+    live = _finite((status.get("firmware_retraction") or {}).get("retract_length"))
+    fr = (cfg or {}).get("firmware_retraction") or {}
+    held = (status.get("gcode_macro _KILN_EDGE_RETRACT") or {}).get("held")
+    return {"available": live is not None, "on": bool(on) and live is not None, "live": live,
+            "configured": _finite(fr.get("retract_length", 0.0)) if fr else None,
+            "speed": _finite(fr.get("retract_speed")),
+            "by_hand": bool(_num(held, int)) and is_printing(status)}
+
+
+def state(status, cfg, records, z_record=None, retraction_on=False):
     """Everything the page shows at start."""
     noz = nozzle(status, cfg)
     sl = slots(status)
@@ -326,6 +342,8 @@ def state(status, cfg, records, z_record=None):
         "tests": [{"id": t, "title": materials.TEST_TITLES[t],
                    "printer": t in materials.PRINTER_TESTS} for t in materials.TESTS],
         "zoffset": zoffset_state(status, z_record),
+        "retraction": retraction_state(status, cfg, retraction_on),
+        "limits": {k: list(v) for k, v in store.LIMITS.items()},
     }
 
 
@@ -336,9 +354,11 @@ def plan(material, mode):
         raise ServiceError(str(e))
 
 
-def make_test(status, cfg, body):
+def make_test(status, cfg, body, retraction_on=False):
     """(filename, gcode, layout) for one test of one slot.
-    body: {slot, test, values?, centre?, material?}"""
+    body: {slot, test, values?, centre?, material?}. retraction_on: the
+    printer sets the saved retraction, so the retraction test prints with
+    G10/G11, as the files it is for do."""
     try:
         n = int(body.get("slot"))
     except (TypeError, ValueError):
@@ -361,10 +381,13 @@ def make_test(status, cfg, body):
                     bed=sl["bed_temp"], values=values,
                     max_temp=_num(ext.get("max_temp"), float) or 300.0,
                     max_velocity=_num(pr.get("max_velocity"), float) or 600.0,
-                    title=title, engine=engine(status) or "ifs")
+                    title=title, engine=engine(status) or "ifs",
+                    firmware_retraction=retraction_state(status, cfg, retraction_on)["on"])
     kw = {}
-    if body.get("centre") is not None and test in ("flow", "temperature"):
-        kw["centre"] = float(body["centre"])
+    if body.get("centre") is not None and test in ("flow", "temperature", "retraction"):
+        kw["centre"] = _finite(body["centre"])
+        if kw["centre"] is None:
+            raise ServiceError("centre must be a number")
     if body.get("range") and test in ("pressure_advance", "retraction", "max_flow"):
         r = body["range"]
         kw.update(start=float(r[0]), end=float(r[1]), step=float(r[2]))
@@ -379,20 +402,26 @@ def make_test(status, cfg, body):
     return fname, text, layout
 
 
-def apply_lines(pa_by_slot, current):
+def apply_lines(pa_by_slot, current, retract_by_slot=None, retraction_on=False):
     """The SET_GCODE_VARIABLE lines that bring _KILN_EDGE_APPLY's per-slot
-    values (pa1-pa4, -1 = nothing saved) to pa_by_slot; [] when they
-    already match."""
+    values (pa1-pa4, retract1-retract4, -1 = nothing saved) and its switch
+    (retraction) up to date; [] when they already match. A variable the
+    macro doesn't have (Klipper still runs an older plugin.cfg: restart
+    pending) is left out, or the whole script would fail."""
+    current = current or {}
+    want = [("pa%d" % n, pa_by_slot.get(n)) for n in (1, 2, 3, 4)]
+    want += [("retract%d" % n, (retract_by_slot or {}).get(n)) for n in (1, 2, 3, 4)]
+    want = [(k, -1.0 if v is None else round(float(v), 4)) for k, v in want]
+    want.append(("retraction", 1.0 if retraction_on else 0.0))
     out = []
-    for n in (1, 2, 3, 4):
-        want = pa_by_slot.get(n)
-        want = -1.0 if want is None else round(float(want), 4)
-        have = (current or {}).get("pa%d" % n)
+    for name, v in want:
+        if not name.startswith("pa") and name not in current:
+            continue
         try:
-            have = round(float(have), 4)
+            have = round(float(current.get(name)), 4)
         except (TypeError, ValueError):
             have = None
-        if have != want:
-            out.append("SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=pa%d "
-                       "VALUE=%s" % (n, ("%.4f" % want) if want >= 0 else "-1"))
+        if have != v:
+            out.append("SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=%s VALUE=%s" % (
+                name, "%d" % v if name == "retraction" else "%.4f" % v if v >= 0 else "-1"))
     return out

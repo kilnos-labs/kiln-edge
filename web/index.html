@@ -71,7 +71,7 @@
       <p class="small muted" id="pick-help"></p>
       <div id="pick-art"></div>
       <div class="row wrap">
-        <label class="small">or type the value <input type="number" id="pick-manual" step="any"></label>
+        <label class="small">or type the value <input type="number" id="pick-manual" step="any" inputmode="decimal"></label>
         <span class="chosen" id="chosen"></span>
       </div>
       <div class="row wrap">
@@ -96,6 +96,35 @@
       whenever this filament is loaded (any slot, any print). The other
       values belong in the slicer: the OrcaSlicer profile has them, and
       Kiln Fire can take them over.</p>
+    <p class="small note hidden" id="retract-note"></p>
+  </section>
+
+  <!-- who sets the retraction -->
+  <section class="card" id="retract-card">
+    <h2>Retraction: the printer's or the slicer's</h2>
+    <label class="check"><input type="checkbox" id="retract-on">
+      <b>Set the retraction too, whenever a filament is loaded</b></label>
+    <p class="small" id="retract-now"></p>
+    <p class="small">Which value a print uses is decided in the slicer:</p>
+    <ul class="small">
+      <li><b>As usual</b>, the slicer writes its own retraction into the
+        file. The printer can't change it, and this switch does nothing for
+        such a file: the value belongs in the slicer's filament profile.</li>
+      <li>With <b>Use firmware retraction</b> on, the file only says "retract
+        now" (G10, G11) and the printer uses its own length. With this
+        switch on, that is the one tuned for the loaded filament; for a
+        filament with none, the printer's configured one.</li>
+    </ul>
+    <p class="small">In OrcaSlicer: <b>Printer settings &gt; Basic
+      information &gt; Advanced &gt; Use firmware retraction</b> (the
+      Advanced settings must be shown). If it asks about "Retract before
+      wipe", answer Yes. Slice the file again.</p>
+    <p class="small muted">A retraction you set yourself during a print (the
+      screen's Settings &gt; Printing &gt; Retraction Settings, or
+      SET_RETRACTION, also one inside the file) is kept to the end of that
+      print, colour changes included. The next print start, or loading a
+      filament with no print running, sets the saved one again. Only the
+      length is set; the retraction speeds stay the printer's.</p>
   </section>
 
   <!-- the printer's first layer -->

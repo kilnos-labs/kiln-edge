@@ -90,11 +90,12 @@ class Records(unittest.TestCase):
         self.assertEqual(s.lookup(recs, SPOOL, 0.6), (None, {}))
         self.assertEqual(s.lookup(recs, {"material": "PLA"}, 0.4), (None, {}))
 
-    def test_slot_pa(self):
+    def test_slot_values(self):
         recs = {"type:PLA": s.merge(None, {"material": "PLA"}, 0.4, {"pa": 0.03}, []),
                 "type:PETG": s.merge(None, {"material": "PETG"}, 0.4, {"flow": 0.97}, [])}
         slots = {1: {"material": "PLA"}, 2: {"material": "PETG"}, 3: {"material": ""}, 4: {}}
-        self.assertEqual(s.slot_pa(recs, slots, 0.4), {1: 0.03, 2: None, 3: None, 4: None})
+        self.assertEqual(s.slot_values(recs, slots, 0.4, "pa"), {1: 0.03, 2: None, 3: None, 4: None})
+        self.assertEqual(s.slot_values(recs, slots, 0.4, "retract"), dict.fromkeys((1, 2, 3, 4)))
 
 
 class Helix(unittest.TestCase):

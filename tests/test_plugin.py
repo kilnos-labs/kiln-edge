@@ -57,6 +57,7 @@ class Files(unittest.TestCase):
         cp = kedge.plugin_cfg()
         self.assertEqual(sorted(cp.sections()), sorted([
             "gcode_macro KILN_EDGE", "gcode_macro _KILN_EDGE_APPLY",
+            "gcode_macro _KILN_EDGE_RETRACT", "gcode_macro _KILN_EDGE_RETRACT_SET",
             "gcode_macro _KILN_EDGE_Z"]))
         for s in cp.sections():
             self.assertTrue(cp.has_option(s, "description"), s)

@@ -1,5 +1,43 @@
 # Changelog
 
+## 0.3.0
+
+- **The printer can set the retraction too**, per filament, as it does the
+  pressure advance: at a slot change, a print start and an auto-refill.
+  For files sliced with **Use firmware retraction** (OrcaSlicer: Printer
+  settings > Basic information > Advanced), where the file only says
+  "retract now" (G10, G11) and the printer decides how far. A filament with
+  nothing saved gets the printer's configured `[firmware_retraction]`
+  length. Thanks to EberN150 for the question.
+  It is **off until you switch it on** (page, card "Retraction: the
+  printer's or the slicer's"), so nothing changes for a retraction you
+  saved for the slicer.
+- A colour change of such a file sits between its G10 and its G11, and
+  Klipper's `SET_RETRACTION` forgets that the filament is retracted: the
+  G11 then does nothing and the print goes on short of filament. Kiln Edge
+  finds out first whether the filament is retracted and keeps it so. No
+  command is wrapped. New macros `_KILN_EDGE_RETRACT` and
+  `_KILN_EDGE_RETRACT_SET`.
+- A retraction set by hand during a print (the screen's Retraction
+  Settings, `SET_RETRACTION`, also inside the file) is kept to the end of
+  that print.
+- Retraction test: a finer pass around your pick (0.05 mm steps, 0.2 mm to
+  each side; the first pass has 0.2 mm steps, so 0.35 couldn't be hit).
+  With the switch on, the bands are printed with G10/G11 at the printer's
+  own retraction speed, as your prints will be.
+- A typed value between two lines, tiles or bands is shown as such on the
+  drawing; one out of range is refused at once.
+- Each slot on the page shows what the printer sets when it is loaded
+  (pressure advance, retraction), and which of them are the printer's own.
+- HelixScreen 1.2 (beta 1 or newer): a filament slot's long-press menu can
+  show the same, for example "Retraction 0.35 mm, PA 0.042". Switch on
+  **Kiln Edge** in HelixScreen's own Settings > Plugins; it asks for no
+  permissions. `screen_menu: False` in `[kiln_edge]` leaves it out.
+- A test print that is cancelled no longer leaves the last pressure advance
+  or retraction it tried until the next print.
+- README: HelixScreen doesn't show the last calibration from its pressure
+  advance store; it only adds its own results to it.
+
 ## 0.2.2
 
 - Fixed: with the Happy Hare plugin on, Klipper stopped at start with

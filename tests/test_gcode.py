@@ -85,7 +85,7 @@ class StartEnd(unittest.TestCase):
             self.assertLess(i_map, i_start[0])
             self.assertRegex(lines[i_start[0]], r"^PRINT_START BED=\d+ EXTRUDER=\d+ TOOL=0$")
             self.assertEqual(lines[-1], "PRINT_END")
-            self.assertEqual(lines[-2], "_KILN_EDGE_APPLY CHANNEL=3")
+            self.assertEqual(lines[-2], "_KILN_EDGE_APPLY CHANNEL=3 RESET=1")
             self.assertIn("M83", lines[:12])
             # nothing extrudes before PRINT_START (it heats, homes, purges)
             for ln in lines[:i_start[0]]:
@@ -198,6 +198,43 @@ class Values(unittest.TestCase):
         # no Z hop on the stringing towers (after the base)
         body = text.split("retraction 0.40 mm")[1]
         self.assertNotRegex(body, r"G1 Z[\d.]+ F600\nG1 X")
+
+    def test_retraction_finer_pass(self):
+        def vals(material, centre):
+            return [it["value"] for it in g.retraction(g.Job(1, material), centre=centre)[1]["items"]]
+        # PLA's 0.2 mm steps can't show 0.35: the finer pass does
+        self.assertNotIn(0.35, [it["value"] for it in g.retraction(g.Job(1, "PLA"))[1]["items"]])
+        self.assertEqual(vals("PLA", 0.4), [0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6])
+        # around a typed value, that one among them; never below 0
+        self.assertIn(0.33, vals("PLA", 0.33))
+        self.assertEqual(vals("TPU", 0.1), [0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3])
+        self.assertEqual(vals("TPU", 0)[0], 0.0)
+        with self.assertRaises(g.GcodeError):
+            vals("PLA", -1)
+
+    def test_retraction_with_g10(self):
+        # the printer sets the retraction: the bands are G10/G11 at each
+        # length, set only while the filament is not retracted
+        text, lay = g.retraction(g.Job(2, "PLA", firmware_retraction=True), centre=0.4)
+        self.assertTrue(lay["firmware"])
+        tower = text.split("; retraction 0.20 mm")[1]
+        self.assertNotRegex(tower.split("_KILN_EDGE_APPLY")[0].rsplit("G1 E-", 1)[0], r"\nG1 E")
+        retracted, sets = False, []
+        for ln in text.split("\n"):
+            if ln in ("G10", "G11"):
+                self.assertNotEqual(retracted, ln == "G10")
+                retracted = ln == "G10"
+            elif ln.startswith("SET_RETRACTION"):
+                self.assertFalse(retracted)
+                sets.append(float(ln.split("RETRACT_LENGTH=")[1]))
+            elif " E" in ln and ln.startswith("G1 X"):
+                self.assertFalse(retracted, ln)
+        self.assertFalse(retracted)     # the next print starts with a clean state
+        self.assertEqual(sets, [it["value"] for it in lay["items"]])
+        # only this test: the others keep their plain moves
+        for test in ("flow", "pressure_advance", "temperature", "max_flow", "first_layer"):
+            self.assertNotIn("G10", g.make(test, g.Job(2, "PLA", firmware_retraction=True))[0])
+        self.assertNotIn("G10", g.retraction(g.Job(2, "PLA"))[0])
 
     def test_max_flow_bands(self):
         job = g.Job(1, "PLA")

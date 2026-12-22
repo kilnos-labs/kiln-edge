@@ -106,6 +106,10 @@ figcaption { font-size: .78rem; color: var(--muted); text-align: center; }
 .results td { padding: .3rem 1rem .3rem 0; border-bottom: 1px solid var(--line); }
 .new { color: var(--ok); font-size: .75rem; }
 .check { display: flex; gap: .5rem; align-items: center; margin: .4rem 0; }
+.card ul { margin: .2rem 0 .6rem; padding-left: 1.2rem; }
+.card li { margin: .25rem 0; }
+.pk.near .tile { stroke: var(--ok); }
+.pk.near text { fill: var(--ok); }
 .saved { display: flex; justify-content: space-between; align-items: center; gap: .6rem;
   padding: .4rem 0; border-bottom: 1px solid var(--line); }
 

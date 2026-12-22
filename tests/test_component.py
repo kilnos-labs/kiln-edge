@@ -36,9 +36,14 @@ STATUS = {
     "print_stats": {"state": "standby", "filename": ""},
     "extruder": {"pressure_advance": 0.04},
     "ad5x_plugins": {"enabled": ["edge", "webslicer"], "api_version": "1.15"},
-    "gcode_macro _KILN_EDGE_APPLY": {"pa1": -1, "pa2": -1, "pa3": -1, "pa4": -1},
+    "gcode_macro _KILN_EDGE_APPLY": {"pa1": -1, "pa2": -1, "pa3": -1, "pa4": -1,
+                                     "retract1": -1, "retract2": -1, "retract3": -1,
+                                     "retract4": -1, "retraction": 0},
+    "gcode_macro _KILN_EDGE_RETRACT": {"last": -1, "held": 0},
+    "firmware_retraction": {"retract_length": 0.7},
     "configfile": {"settings": {"extruder": {"pressure_advance": 0.04, "max_temp": 350},
-                                "printer": {"max_velocity": 600}}},
+                                "printer": {"max_velocity": 600},
+                                "firmware_retraction": {"retract_length": 0.7}}},
 }
 
 
@@ -190,7 +195,8 @@ class Component(unittest.TestCase):
         for name in ("ui", "app.js", "art.js", "style.css"):
             self.assertFalse(eps["/server/kiln_edge/" + name]["auth"])
             self.assertFalse(eps["/server/kiln_edge/" + name]["wrap"])
-        for name in ("state", "plan", "test", "save", "zoffset", "orca", "records", "forget"):
+        for name in ("state", "plan", "test", "save", "zoffset", "retraction", "orca", "records",
+                     "forget"):
             self.assertTrue(eps["/server/kiln_edge/" + name]["auth"], name)
         self.assertIn("<title>Kiln Edge</title>", self.call("ui"))
         self.assertIn("kiln_edge_link", self.server.remote)
@@ -251,6 +257,7 @@ class Component(unittest.TestCase):
         # the slot's value goes to Klipper at once
         self.assertEqual(self.kl.gcode, [
             "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=pa2 VALUE=0.0450\n"
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=retract2 VALUE=0.8000\n"
             "_KILN_EDGE_APPLY CHANNEL=2"])
 
     def test_save_without_webslicer_or_pa(self):
@@ -314,7 +321,7 @@ class Component(unittest.TestCase):
         self.status["print_stats"]["state"] = "printing"
         self.status["print_stats"]["filename"] = "benchy.gcode"
         run(cb({"print_stats": {"state": "printing"}}, 1.0))
-        self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY CHANNEL=2"])
+        self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY CHANNEL=2 RESET=1"])
         # paused and resumed: not a new start
         self.kl.gcode.clear()
         for state in ("paused", "printing"):
@@ -333,6 +340,68 @@ class Component(unittest.TestCase):
                                       "filename": "kiln-edge/slot2-petg-flow.gcode"}
         run(cb({"print_stats": {"state": "printing"}}, 1.0))
         self.assertEqual(self.kl.gcode, [])
+
+    def test_test_print_over(self):
+        # finished or cancelled: the lengths and values it tried out go
+        run(self.server.events["server:klippy_ready"]())
+        cb = self.kl.subs[0]
+        for end in ("complete", "cancelled"):
+            name = "kiln-edge/slot2-petg-retraction.gcode"
+            self.status["print_stats"] = {"state": "printing", "filename": name}
+            run(cb({"print_stats": {"state": "printing", "filename": name}}, 1.0))
+            self.kl.gcode.clear()
+            self.status["print_stats"]["state"] = end
+            run(cb({"print_stats": {"state": end}}, 2.0))
+            self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY CHANNEL=2 RESET=1"])
+
+    def test_retraction_switch(self):
+        macro = self.status["gcode_macro _KILN_EDGE_APPLY"]
+        run(self.server.events["server:klippy_ready"]())
+        st = self.call("state")["retraction"]
+        # off until switched on, also with a retraction saved for the slicer
+        self.assertEqual((st["available"], st["on"], st["configured"]), (True, False, 0.7))
+        self.call("save", {"slot": 2, "values": {"retract": 0.35}, "tests": []})
+        self.assertFalse(any("retraction VALUE=1" in s for s in self.kl.gcode))
+        macro["retract2"] = 0.35
+        self.assertNotIn("SET_RETRACTION", self.tower())
+        self.kl.gcode.clear()
+        self.assertTrue(self.call("retraction", {"on": True})["on"])
+        self.assertEqual(self.kl.gcode, [
+            "SET_GCODE_VARIABLE MACRO=_KILN_EDGE_APPLY VARIABLE=retraction VALUE=1",
+            "_KILN_EDGE_APPLY PA=0"])
+        macro["retraction"] = 1
+        self.assertTrue(self.call("state")["retraction"]["on"])
+        self.assertIn("SET_RETRACTION", self.tower())
+        # a resume: the retraction only, the pressure advance stays
+        cb = self.kl.subs[0]
+        self.kl.gcode.clear()
+        for state in ("printing", "paused", "printing"):
+            self.status["print_stats"] = {"state": state, "filename": "a.gcode"}
+            run(cb({"print_stats": {"state": state, "filename": "a.gcode"}}, 1.0))
+        self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY CHANNEL=2 RESET=1", "_KILN_EDGE_APPLY PA=0"])
+        # off, with no slot loaded: the macro puts the printer's own back
+        self.status["ifs"]["channel"] = 0
+        self.kl.gcode.clear()
+        self.assertFalse(self.call("retraction", {"on": False})["on"])
+        self.assertEqual(self.kl.gcode[-1], "_KILN_EDGE_APPLY PA=0")
+
+    def tower(self):
+        r = self.call("test", {"slot": 2, "test": "retraction"})
+        with open(os.path.join(self.tmp, "gcodes", r["filename"])) as f:
+            return f.read()
+
+    def test_retraction_switch_refused(self):
+        with self.assertRaises(ServerError):
+            self.call("retraction", {"on": "yes"})
+        del self.status["gcode_macro _KILN_EDGE_APPLY"]["retraction"]
+        with self.assertRaises(ServerError) as e:     # Klipper not restarted yet
+            self.call("retraction", {"on": True})
+        self.assertEqual(e.exception.status_code, 409)
+        del self.status["firmware_retraction"]
+        with self.assertRaises(ServerError):
+            self.call("retraction", {"on": True})
+        self.assertEqual(self.kl.gcode, [])
+        self.assertNotIn("kiln_edge_printer", self.db.ns)
 
     def happy_hare(self):
         """Happy Hare drives the IFS: no printer.ifs / ifs_materials."""

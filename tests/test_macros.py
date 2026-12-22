@@ -22,7 +22,8 @@ class Apply(unittest.TestCase):
 
     def test_variables(self):
         self.assertEqual(kedge.macro_vars(self.cp, APPLY),
-                         {"pa1": -1, "pa2": -1, "pa3": -1, "pa4": -1})
+                         {"pa1": -1, "pa2": -1, "pa3": -1, "pa4": -1, "retract1": -1,
+                          "retract2": -1, "retract3": -1, "retract4": -1, "retraction": 0})
 
     def test_loaded_slot(self):
         self.assertEqual(kedge.render(self.cp, APPLY, printer(2)),
@@ -42,6 +43,86 @@ class Apply(unittest.TestCase):
         p = printer(2)
         del p["ifs"]
         self.assertEqual(kedge.render(self.cp, APPLY, p), [])
+
+
+class Retraction(unittest.TestCase):
+    """What the retraction macros send; what it does to the filament is in
+    tests/test_retraction_klippy.py."""
+    SEC = "gcode_macro _KILN_EDGE_RETRACT"
+
+    def setUp(self):
+        self.cp = kedge.plugin_cfg()
+
+    def printer(self, live=0.7, on=1, last=-1, held=0, state="standby", hot=True):
+        p = printer(1)
+        p["configfile"]["settings"]["firmware_retraction"] = {"retract_length": 0.7}
+        p["firmware_retraction"] = {"retract_length": live, "unretract_speed": 35,
+                                    "unretract_extra_length": 0}
+        p[APPLY].update(retract1=0.35, retract2=-1, retract3=0.7, retract4=0, retraction=on)
+        p[self.SEC] = {"last": last, "held": held}
+        p["print_stats"] = {"state": state}
+        p["toolhead"] = {"extruder": "extruder"}
+        p["extruder"] = {"can_extrude": hot}
+        p["gcode_move"] = {"position": {"e": 12.5}, "extrude_factor": 1.0}
+        return p
+
+    def sent(self, ch=1, params=(), **kw):
+        out = kedge.render(self.cp, self.SEC, self.printer(**kw), dict(params, CHANNEL=str(ch)))
+        return [ln for ln in out if not ln.startswith("SET_GCODE_VARIABLE")], \
+            {ln.split("VARIABLE=")[1].split()[0]: ln.split("VALUE=")[1] for ln in out
+             if ln.startswith("SET_GCODE_VARIABLE")}
+
+    def test_off_sends_nothing(self):
+        # the default, and a printer without [firmware_retraction]
+        self.assertEqual(kedge.render(self.cp, APPLY, self.printer(on=0)),
+                         ["SET_PRESSURE_ADVANCE ADVANCE=0.04"])
+        self.assertEqual(kedge.render(self.cp, APPLY, self.printer(on=0), {"PA": "0"}), [])
+        p = self.printer()
+        del p["firmware_retraction"]
+        self.assertEqual(kedge.render(self.cp, APPLY, p), ["SET_PRESSURE_ADVANCE ADVANCE=0.04"])
+
+    def test_on(self):
+        self.assertEqual(kedge.render(self.cp, APPLY, self.printer(), {"RESET": "1"}),
+                         ["SET_PRESSURE_ADVANCE ADVANCE=0.04",
+                          "_KILN_EDGE_RETRACT CHANNEL=1 RESET=1"])
+
+    def test_saved_or_configured(self):
+        self.assertEqual(self.sent(1), (["SET_RETRACTION RETRACT_LENGTH=0.3500"],
+                                        {"held": "0", "last": "0.3500"}))
+        # nothing saved: the configured one, never the last spool's
+        self.assertEqual(self.sent(2, live=0.35, last=0.35)[0], ["SET_RETRACTION RETRACT_LENGTH=0.7000"])
+        self.assertEqual(self.sent(4)[0], ["SET_RETRACTION RETRACT_LENGTH=0.0000"])
+        self.assertEqual(self.sent(3)[0], [])       # the same: nothing
+        self.assertEqual(self.sent(0)[0], [])       # no slot loaded
+
+    def test_in_a_print(self):
+        for state in ("printing", "paused"):
+            self.assertEqual(self.sent(1, state=state)[0], [
+                "G10", "_KILN_EDGE_RETRACT_SET NEW=0.3500 OLD=0.70000 E=12.50000"])
+        # cold: at the print start nothing is retracted; in a pause it
+        # waits for the resume, the variables too
+        self.assertEqual(self.sent(1, state="printing", hot=False)[0],
+                         ["SET_RETRACTION RETRACT_LENGTH=0.3500"])
+        self.assertEqual(self.sent(1, state="paused", hot=False), ([], {}))
+
+    def test_set_by_hand(self):
+        lines, var = self.sent(1, live=0.9, last=0.7, state="printing")
+        self.assertEqual(len(lines), 1)
+        self.assertIn("RESPOND", lines[0])
+        self.assertIn("0.90 mm", lines[0])
+        self.assertEqual(var, {"held": "1"})
+        self.assertEqual(self.sent(2, live=0.9, last=0.7, held=1, state="printing"), ([], {"held": "1"}))
+        # the next print start, or a load with no print running
+        self.assertEqual(self.sent(1, {"RESET": "1"}, live=0.9, last=0.7, held=1, state="printing",
+                                   hot=False),
+                         (["SET_RETRACTION RETRACT_LENGTH=0.3500"], {"held": "0", "last": "0.3500"}))
+        self.assertEqual(self.sent(1, live=0.9, last=0.7, held=1)[1]["held"], "0")
+
+    def test_switched_off_again(self):
+        self.assertEqual(self.sent(0, on=0, live=0.35, last=0.35),
+                         (["SET_RETRACTION RETRACT_LENGTH=0.7000"], {"held": "0", "last": "-1"}))
+        # someone else's value since: left
+        self.assertEqual(self.sent(0, on=0, live=0.9, last=0.35), ([], {"held": "0", "last": "-1"}))
 
 
 class NoWrappers(unittest.TestCase):

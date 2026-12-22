@@ -34,11 +34,20 @@ STATUS = {
     "save_variables": {"variables": {"zoffset": {"z": -0.05}}},
     "gcode_macro SET_GCODE_OFFSET": {"min_z": -1.0, "max_z": 1.0},
     "gcode_macro _CHECK_Z_APPLY": {"drift": 0.0},
+    "firmware_retraction": {"retract_length": 0.7},
+    "gcode_macro _KILN_EDGE_RETRACT": {"last": -1, "held": 0},
 }
-CFG = {"extruder": {"pressure_advance": 0.04, "max_temp": 350}, "printer": {"max_velocity": 600}}
+CFG = {"extruder": {"pressure_advance": 0.04, "max_temp": 350}, "printer": {"max_velocity": 600},
+       "firmware_retraction": {"retract_length": 0.7, "retract_speed": 35}}
 DB = {store.NAMESPACE: {}, store.PRINTER_NAMESPACE: {}}
 WEB = {"ui": ("index.html", "text/html"), "app.js": ("app.js", "application/javascript"),
        "art.js": ("art.js", "application/javascript"), "style.css": ("style.css", "text/css")}
+
+
+def retraction_on():
+    return bool((DB[store.PRINTER_NAMESPACE].get(store.RETRACTION_KEY) or {}).get("on"))
+
+
 OUT = os.path.join(PLUGIN, ".dev", "gcodes")
 
 
@@ -72,7 +81,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if name == "state":
                 return self.ok(service.state(STATUS, CFG, recs,
-                                             DB[store.PRINTER_NAMESPACE].get(store.Z_KEY)))
+                                             DB[store.PRINTER_NAMESPACE].get(store.Z_KEY),
+                                             retraction_on()))
             if name == "plan":
                 sl = service.slots(STATUS)[int(q["slot"])]
                 return self.ok({"tests": service.plan(sl["material"], q["mode"])})
@@ -92,7 +102,7 @@ class Handler(BaseHTTPRequestHandler):
         recs = DB[store.NAMESPACE]
         try:
             if name == "test":
-                fn, text, layout = service.make_test(STATUS, CFG, body)
+                fn, text, layout = service.make_test(STATUS, CFG, body, retraction_on())
                 path = os.path.join(OUT, fn)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "w") as f:
@@ -106,6 +116,12 @@ class Handler(BaseHTTPRequestHandler):
                                         body.get("tests") or [])
                 return self.ok({"key": key, "saved": recs[key]["nozzles"]["0.4"],
                                 "also": ["HelixScreen"] + (["Kiln Fire"] if body.get("webslicer") else [])})
+            if name == "retraction":
+                DB[store.PRINTER_NAMESPACE][store.RETRACTION_KEY] = {"on": bool(body["on"])}
+                v = store.slot_values(recs, service.slots(STATUS), 0.4, "retract")[2]
+                STATUS["firmware_retraction"]["retract_length"] = \
+                    v if body["on"] and v is not None else 0.7
+                return self.ok(service.retraction_state(STATUS, CFG, body["on"]))
             if name == "zoffset":
                 # Kiln's SET_GCODE_OFFSET, idle: Z= saved (drift is 0 here)
                 _, new, rec = service.zoffset_save(STATUS, body, 0.4,

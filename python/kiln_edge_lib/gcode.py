@@ -9,6 +9,11 @@
 # screen, and PRINT_END. Before PRINT_END the slot's own pressure advance is
 # put back (_KILN_EDGE_APPLY), since the pressure advance test changes it.
 #
+# Retractions are plain E moves. Only the retraction test prints with G10,
+# G11 and SET_RETRACTION RETRACT_LENGTH= when the printer sets the saved
+# retraction (the page's switch): then it tests what those prints will do,
+# the printer's own retraction speeds with it.
+#
 # Each generator returns (gcode, layout): layout tells the page what is
 # where on the bed, so it can draw the print and turn the pick (a line, a
 # tile, a band) into the value.
@@ -21,8 +26,9 @@
 import math
 
 from . import VERSION
-from .materials import (FLOW_COARSE, FLOW_FINE_SPAN, FLOW_FINE_STEP, profile,
-                        steps, temp_range)
+from .materials import (FLOW_COARSE, FLOW_FINE_SPAN, FLOW_FINE_STEP,
+                        RETRACT_FINE_SPAN, RETRACT_FINE_STEP, profile, steps,
+                        temp_range)
 
 BED = 220.0
 MARGIN = 15.0
@@ -70,10 +76,12 @@ class Job:
     temp/bed °C (0: the family's); nozzle mm; values the results so far
     (pa, flow (1.0 = 100 %), retract, max_flow, temp); max_temp the hot
     end's; max_velocity the printer's (mm/s); title for the file's note;
-    engine what drives the IFS ("ifs" Kiln's, "mmu" Happy Hare's)."""
+    engine what drives the IFS ("ifs" Kiln's, "mmu" Happy Hare's);
+    firmware_retraction: the retraction test uses G10/G11."""
 
     def __init__(self, slot, material, nozzle=0.4, temp=0, bed=0, values=None,
-                 max_temp=300.0, max_velocity=600.0, title="", engine="ifs"):
+                 max_temp=300.0, max_velocity=600.0, title="", engine="ifs",
+                 firmware_retraction=False):
         if slot not in (1, 2, 3, 4):
             raise GcodeError("slot must be 1-4")
         if not 0.1 <= float(nozzle) <= 1.2:
@@ -90,6 +98,7 @@ class Job:
         self.bed = int(bed or self.prof["bed"])
         self.title = title or self.material
         self.engine = engine
+        self.firmware_retraction = bool(firmware_retraction)
 
     def clamp_temp(self, t):
         return int(min(max(float(t), 170.0), self.max_temp - 10))
@@ -118,6 +127,7 @@ class Writer:
         self.retracted = False
         self.layer = 0
         self.hop = True   # off for the stringing towers: a hop hides strings
+        self.g10 = False  # retract with G10/G11 (the retraction test)
         j = job
         self.add("; Kiln Edge %s: %s test, %s, slot %d, nozzle %s mm"
                  % (VERSION, test, j.title, j.slot, j.nozzle))
@@ -153,13 +163,17 @@ class Writer:
 
     def do_retract(self):
         r = self.job.retract()
-        if not self.retracted and r > 0:
+        if self.g10 and not self.retracted:
+            self.add("G10")
+        elif not self.retracted and r > 0:
             self.add("G1 E-%.3f F%d" % (r, self.job.prof["retract_speed"] * 60))
         self.retracted = True
 
     def unretract(self):
         r = self.job.retract()
-        if self.retracted and r > 0:
+        if self.g10 and self.retracted:
+            self.add("G11")
+        elif self.retracted and r > 0:
             self.add("G1 E%.3f F%d" % (r, self.job.prof["retract_speed"] * 60))
         self.retracted = False
 
@@ -186,9 +200,14 @@ class Writer:
         self.x, self.y = x, y
 
     def finish(self):
+        if self.g10:
+            # Klipper must not think the next print starts retracted
+            self.unretract()
+            self.g10 = False
         self.do_retract()
         self.add("M106 S0")
-        self.add("_KILN_EDGE_APPLY CHANNEL=%d" % self.job.slot)
+        # RESET=1: the lengths the retraction test set are not "by hand"
+        self.add("_KILN_EDGE_APPLY CHANNEL=%d RESET=1" % self.job.slot)
         self.add("PRINT_END")
         return "\n".join(self.out) + "\n"
 
@@ -407,10 +426,23 @@ def temperature(job, centre=None):
     return w.finish(), layout
 
 
-def retraction(job, start=None, end=None, step=None):
+def retract_values(job, centre=None, start=None, end=None, step=None):
+    """The bands' lengths: the family's sweep, or with centre= the finer
+    pass around it (never below 0)."""
+    if centre is not None:
+        c = round(float(centre), 3)
+        if not 0 <= c <= 10:
+            raise GcodeError("retraction %s mm is outside 0-10" % centre)
+        k = min(int(round(RETRACT_FINE_SPAN / RETRACT_FINE_STEP)),
+                int((c + 1e-6) / RETRACT_FINE_STEP))
+        return steps(c - k * RETRACT_FINE_STEP, c + RETRACT_FINE_SPAN, RETRACT_FINE_STEP)
     s, e, st = job.prof["retract"]
-    vals = steps(s if start is None else start, e if end is None else end,
+    return steps(s if start is None else start, e if end is None else end,
                  st if step is None else step)
+
+
+def retraction(job, start=None, end=None, step=None, centre=None):
+    vals = retract_values(job, centre, start, end, step)
     width = line_width(job.nozzle)
     height = layer_height(job.nozzle)
     band = 4.0
@@ -419,16 +451,24 @@ def retraction(job, start=None, end=None, step=None):
     w = Writer(job, "retraction", 1 + per_band * len(vals))
     z = _base(w, job, width, height, speed)
     w.hop = False
+    w.g10 = job.firmware_retraction and not w.retracted
     w.add("M106 S%d" % job.prof["fan"])
     items = []
     for b, r in enumerate(vals):
         job.values["retract"] = r
         w.add("; retraction %.2f mm" % r)
+        if w.g10:
+            # only while not retracted: SET_RETRACTION makes Klipper forget
+            # a G10, and the G11 after it would do nothing
+            w.unretract()
+            w.add("SET_RETRACTION RETRACT_LENGTH=%.3f" % r)
         _pillars(w, job, z, per_band, height, width, speed)
         items.append({"n": b + 1, "value": r, "z": [round(z, 2), round(z + per_band * height, 2)]})
         z += per_band * height
+    w_g10 = w.g10
     layout = {"test": "retraction", "kind": "bands", "items": items,
-              "band_mm": band, "base_mm": height, "order": "shortest at the bottom"}
+              "band_mm": band, "base_mm": height, "order": "shortest at the bottom",
+              "firmware": w_g10}
     return w.finish(), layout
 
 

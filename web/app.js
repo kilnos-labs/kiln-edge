@@ -58,6 +58,8 @@
   function toStore(test, v) { return test === 'flow' ? Math.round(v * 10) / 1000 : v; }
   function fromStore(key, v) { return key === 'flow' ? v * 100 : v; }
 
+  // a retraction length: 0.35, 0.4, 1 (no rounding to 0.1)
+  function len(v) { return v == null ? '–' : Number(Number(v).toFixed(3)) + ' mm'; }
   function mm(v) { return v == null ? '–' : Number(v).toFixed(3) + ' mm'; }
   function isPrinterTest(id) {
     return S.state.tests.some(function (t) { return t.id === id && t.printer; });
@@ -69,6 +71,9 @@
     c.push('<span class="chip">Nozzle ' + st.nozzle + ' mm</span>');
     if (st.pressure_advance != null) {
       c.push('<span class="chip">PA now ' + Number(st.pressure_advance).toFixed(3) + '</span>');
+    }
+    if (st.retraction.on) {
+      c.push('<span class="chip">Retraction now ' + len(st.retraction.live) + '</span>');
     }
     if (st.printing) c.push('<span class="chip warn">Printing</span>');
     if (!st.api_ok) c.push('<span class="chip warn">Needs Kiln OS plugin API 1.14</span>');
@@ -98,13 +103,54 @@
         '<span class="sl-n">Slot ' + s.n + (s.loaded ? ' · loaded' : '') + '</span>' +
         '<b>' + esc(s.material || 'empty') + '</b>' +
         (name ? '<span class="small">' + esc(name) + '</span>' : '') +
-        '<span class="small muted">' + note + '</span></button>';
+        '<span class="small muted">' + note + '</span>' +
+        (s.material ? '<span class="small">' + printerSets(s.saved || {}) + '</span>' : '') + '</button>';
     }).join('');
     $('slots').innerHTML = html;
     Array.prototype.forEach.call($('slots').querySelectorAll('.slot'), function (b) {
       b.onclick = function () { pickSlot(Number(b.dataset.slot)); };
     });
   }
+  // what the printer sets when this slot is loaded
+  function printerSets(v) {
+    var st = S.state, r = st.retraction, own = ' (the printer\'s own)';
+    return 'The printer sets: PA ' + (v.pa != null ? v.pa : st.default_pa + own) +
+      (r.on ? ', retraction ' + (v.retract != null ? len(v.retract) : len(r.configured) + own) : '');
+  }
+
+  // ---------- the retraction switch ----------
+  function renderRetraction() {
+    var r = S.state.retraction, t;
+    $('retract-on').checked = r.on;
+    $('retract-on').disabled = !r.available;
+    if (!r.available) t = 'Klipper has no [firmware_retraction] on this printer.';
+    else {
+      t = 'Now: <b>' + len(r.live) + '</b>' + (r.by_hand ?
+        ' (set by hand or by the file, kept for this print)' : '') +
+        '. The printer\'s configured length: ' + len(r.configured) + '.' +
+        (r.on ? '' : ' Switched off: Kiln Edge leaves the retraction alone.');
+    }
+    $('retract-now').innerHTML = t;
+  }
+  function switchRetraction() {
+    var on = $('retract-on').checked;
+    $('retract-on').disabled = true;
+    api('retraction', {on: on}).then(function () {
+      say(on ? 'On: files sliced with "Use firmware retraction" get each filament\'s own retraction.' :
+        'Off: the printer\'s configured retraction is used again.', 'ok');
+    }).catch(function (e) { say(e.message, 'error'); }).then(load);
+  }
+  function retractNote() {
+    var on = S.state.retraction.on, tuned = S.values.retract != null;
+    show('retract-note', tuned && S.state.retraction.available);
+    $('retract-note').textContent = on ?
+      'The retraction is set by the printer too, in files sliced with "Use firmware retraction" ' +
+      '(OrcaSlicer: Printer settings > Basic information > Advanced). A filament profile can\'t switch that on: ' +
+      'set it once in the printer profile. The OrcaSlicer profile has the same length; Orca ignores it then.' :
+      'The retraction counts only once it is in the slicer. Or let the printer set it, as it does the pressure ' +
+      'advance: "Set the retraction too" below.';
+  }
+
   function slotInfo() {
     return S.state.slots.filter(function (s) { return s.n === S.slot; })[0];
   }
@@ -227,6 +273,7 @@
       el.onclick = function () { choose(Number(el.dataset.v)); };
     });
     $('test-info').textContent = info(t, l);
+    if (S.pickValue != null) choose(S.pickValue);
   }
   function info(t, l) {
     var n = l.items.length, a = l.items[0].value, b = l.items[n - 1].value;
@@ -237,6 +284,10 @@
       s = n + ' tiles, ' + fmt(t, a) + ' (furthest) to ' + fmt(t, b) + ' (closest) on top of the ' +
         'saved Z offset' + (z.saved != null ? ' (' + mm(z.saved) + ')' : '') + '.';
       if (l.note) s += ' ' + l.note;
+    }
+    if (t === 'retraction') {
+      s += l.firmware ? ' Printed with G10/G11, at the printer\'s own retraction speed, as your prints will be.' :
+        ' Printed with the retraction in the file, as slicers do.';
     }
     if (t === 'max_flow' && l.items.some(function (x) { return x.capped; })) {
       s += ' The top bands reach the printer\'s top speed: they show its limit, not the filament\'s.';
@@ -283,15 +334,43 @@
     }
     return '<svg class="pickart" viewBox="0 0 ' + w + ' ' + h + '">' + out + '</svg>';
   }
+  // the printed ones a typed value lies between: [below, above]
+  function between(items, v) {
+    var lo = null, hi = null;
+    items.forEach(function (x) {
+      if (x.value < v && (!lo || x.value > lo.value)) lo = x;
+      if (x.value > v && (!hi || x.value < hi.value)) hi = x;
+    });
+    return lo && hi ? [lo, hi] : [];
+  }
   function choose(v) {
-    var t = S.tests[S.i];
+    var t = S.tests[S.i], items = S.layout ? S.layout.items : [];
+    var lim = S.state.limits[KEY[t]], sv = toStore(t, v);
+    if (lim && (sv < lim[0] || sv > lim[1])) {
+      return unchoose(fmt(t, v) + ' is outside ' + fmt(t, fromStore(KEY[t], lim[0])) + ' to ' +
+        fmt(t, fromStore(KEY[t], lim[1])));
+    }
+    var hit = items.some(function (x) { return x.value === v; });
+    var near = hit ? [] : between(items, v);
     S.pickValue = v;
     Array.prototype.forEach.call($('pick-art').querySelectorAll('[data-v]'), function (el) {
-      el.classList.toggle('sel', Number(el.dataset.v) === v);
+      var x = Number(el.dataset.v);
+      el.classList.toggle('sel', x === v);
+      el.classList.toggle('near', near.some(function (i) { return i.value === x; }));
     });
-    $('chosen').textContent = 'Chosen: ' + fmt(t, v);
+    $('chosen').textContent = 'Chosen: ' + fmt(t, v) +
+      (near.length ? ' (between ' + near[0].n + ' and ' + near[1].n + ')' : '');
     $('next-btn').disabled = false;
-    show('fine-btn', t === 'flow' && S.centre == null);
+    show('fine-btn', (t === 'flow' || t === 'retraction') && S.centre == null);
+  }
+  function unchoose(why) {
+    S.pickValue = null;
+    Array.prototype.forEach.call($('pick-art').querySelectorAll('[data-v]'), function (el) {
+      el.classList.remove('sel', 'near');
+    });
+    $('chosen').textContent = why || '';
+    $('next-btn').disabled = true;
+    show('fine-btn', false);
   }
 
   function saveZ() {
@@ -355,6 +434,7 @@
         '</td></tr>';
     }).join('');
     $('results').innerHTML = rows;
+    retractNote();
     show('webslicer-row', S.state.webslicer);
     show('fire-link', false);
     show('step-save', true);
@@ -382,7 +462,9 @@
       a.href = URL.createObjectURL(blob);
       a.download = r.profile.name.replace(/[^A-Za-z0-9 ()+-]+/g, '') + '.json';
       document.body.appendChild(a); a.click(); a.remove();
-      say('Import it in OrcaSlicer: File, Import, Import Configs. Save the results first if you haven\'t.', 'ok');
+      say('Import it in OrcaSlicer: File, Import, Import Configs. Save the results first if you haven\'t.' +
+        (S.state.retraction.on ? ' For the printer\'s retraction, also switch on "Use firmware retraction" in the ' +
+          'printer profile (Basic information > Advanced): a filament profile can\'t.' : ''), 'ok');
     }).catch(function (e) { say(e.message, 'error'); });
   }
 
@@ -396,7 +478,8 @@
         var v = r.nozzles[n];
         return n + ' mm: ' + ['pa', 'flow', 'temp', 'retract', 'max_flow'].filter(function (x) {
           return v[x] != null; }).map(function (x) {
-          return x === 'flow' ? 'flow ' + (v.flow * 100).toFixed(1) + ' %' : x + ' ' + v[x]; }).join(', ');
+          return x === 'flow' ? 'flow ' + (v.flow * 100).toFixed(1) + ' %' :
+            x === 'retract' ? 'retraction ' + len(v[x]) : x === 'pa' ? 'PA ' + v[x] : x + ' ' + v[x]; }).join(', ');
       }).join('; ');
       var name = [m.vendor, m.name].filter(Boolean).join(' ') || ('any ' + m.material);
       return '<div class="saved"><div><b>' + esc(name) + '</b> <span class="muted small">' + esc(m.material) +
@@ -417,7 +500,7 @@
   function load() {
     return Promise.all([api('state'), api('records')]).then(function (res) {
       S.state = res[0];
-      renderChips(); renderSlots(); renderZ(); renderSaved(res[1].records);
+      renderChips(); renderSlots(); renderZ(); renderRetraction(); renderSaved(res[1].records);
     }).catch(function (e) { say(e.message, 'error'); });
   }
 
@@ -433,9 +516,10 @@
   $('fine-btn').onclick = function () { startTest(S.pickValue); };
   $('pick-manual').oninput = function () {
     var v = parseFloat($('pick-manual').value);
-    if (!isNaN(v)) choose(v);
+    if (isNaN(v)) unchoose(); else choose(v);
   };
   $('save-btn').onclick = save;
+  $('retract-on').onchange = switchRetraction;
   $('z-btn').onclick = startZ;
   $('orca-btn').onclick = orca;
   load();

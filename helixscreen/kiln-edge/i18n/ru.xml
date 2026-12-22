@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<translations languages="ru">
+  <translation tag="Tuned values" ru="Подобранные значения"/>
+  <!-- "Retraction", "PA" and "mm" are in the app's own catalog -->
+  <translation tag="Not tuned: the printer's own values" ru="Не настроено: значения принтера"/>
+</translations>
