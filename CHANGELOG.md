@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1
+
+- README and page: with **Use firmware retraction**, print several colours
+  with a prime tower. The printer pulls new filament back 3 mm after a
+  colour change's purge, and such a file puts only one retraction length
+  back, so about 2 mm is missing at the start of each colour. Found on a
+  simulated AD5X; the file OrcaSlicer 2.5.2 writes says the same. Not caused by Kiln
+  Edge, and only a warning: nothing else changed.
+
 ## 0.3.0
 
 - **The printer can set the retraction too**, per filament, as it does the

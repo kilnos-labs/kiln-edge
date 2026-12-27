@@ -136,7 +136,8 @@
     var on = $('retract-on').checked;
     $('retract-on').disabled = true;
     api('retraction', {on: on}).then(function () {
-      say(on ? 'On: files sliced with "Use firmware retraction" get each filament\'s own retraction.' :
+      say(on ? 'On: files sliced with "Use firmware retraction" get each filament\'s own retraction. ' +
+        'Several colours: with a prime tower.' :
         'Off: the printer\'s configured retraction is used again.', 'ok');
     }).catch(function (e) { say(e.message, 'error'); }).then(load);
   }

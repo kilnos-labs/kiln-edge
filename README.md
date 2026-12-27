@@ -109,6 +109,15 @@ about "Retract before wipe", answer Yes: Orca switches wiping off, which
 it can't do with firmware retraction. Set it once in the printer profile; a
 filament profile can't switch it on. Slice the file again.
 
+**Several colours: use a prime tower with it.** After a colour change the
+printer purges and pulls the new filament back 3 mm. A slicer with its own
+retraction puts those 3 mm back; with firmware retraction the file only
+says G11, which puts back one retraction length. The rest, about 2 mm, is
+missing at the start of each colour, and without a prime tower that can
+leave a gap in the part. So for several colours turn the prime tower on, or
+leave **Use firmware retraction** off. It is the same with Kiln Edge's
+switch on or off.
+
 With the switch on:
 
 - The length is set at the same moments as the pressure advance: a slot
