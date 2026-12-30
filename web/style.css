@@ -108,6 +108,8 @@ figcaption { font-size: .78rem; color: var(--muted); text-align: center; }
 .check { display: flex; gap: .5rem; align-items: center; margin: .4rem 0; }
 .card ul { margin: .2rem 0 .6rem; padding-left: 1.2rem; }
 .card li { margin: .25rem 0; }
+.slot .warn { color: var(--warn); }
+.pickart .edge { fill: var(--accent); opacity: .6; }
 .pk.near .tile { stroke: var(--ok); }
 .pk.near text { fill: var(--ok); }
 .saved { display: flex; justify-content: space-between; align-items: center; gap: .6rem;

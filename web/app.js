@@ -9,7 +9,7 @@
   var BASE = '/server/kiln_edge/';
   var S = {state: null, slot: null, mode: null, tests: [], i: 0,
            values: {}, done: [], layout: null, pickValue: null, savedKey: null,
-           zSaved: null};
+           zSaved: null, started: null};
 
   function $(id) { return document.getElementById(id); }
   function show(id, on) { $(id).classList.toggle('hidden', !on); }
@@ -75,14 +75,50 @@
     if (st.retraction.on) {
       c.push('<span class="chip">Retraction now ' + len(st.retraction.live) + '</span>');
     }
-    if (st.printing) c.push('<span class="chip warn">Printing</span>');
+    if (st.printing) {
+      c.push('<span class="chip warn">' + (st.print.state === 'paused' ? 'Print paused' : 'Printing') + '</span>');
+    }
     if (!st.api_ok) c.push('<span class="chip warn">Needs Kiln OS plugin API 1.14</span>');
     if (st.webslicer) c.push('<span class="chip ok">Kiln Fire</span>');
     $('chips').innerHTML = c.join('');
     $('ver').textContent = st.version;
   }
 
+  // ---------- what the printer does now ----------
+  function renderPrint() {
+    var p = S.state.print, t = '';
+    if (p.state === 'printing') {
+      t = p.test ? 'The test is printing. The next one can start when it has finished.' :
+        'The printer is printing ' + p.file + '. A test can start when it has finished.';
+    } else if (p.state === 'paused') {
+      t = 'The print is paused (' + p.file + '). Resume or cancel it on the printer: until then no test can start.';
+    } else if (S.started && p.file === S.started.file && Date.now() - S.started.at > 10000) {
+      // (just started, the printer may still show how the last print ended)
+      if (p.state === 'complete') t = 'The test is finished. When it has cooled, pick the best one below. ' +
+        'The next test starts only when you press "Print this test".';
+      else if (p.state === 'cancelled') t = 'The test was cancelled. You can print it again.';
+      else if (p.state === 'error') t = 'The test stopped with an error: ' + (p.message || 'see the console') + '.';
+      if (t && !S.started.over) { S.started.over = true; say(''); }
+    }
+    $('print-now').textContent = t;
+    show('print-now', !!t);
+    $('print-btn').disabled = $('confirm-yes').disabled = S.state.printing;
+  }
+  // the printer's side of the page, kept up to date
+  function refresh() {
+    if (document.hidden || !S.state) return;
+    api('state').then(function (st) {
+      S.state = st;
+      renderChips(); renderSlots(); renderPrint();
+    }).catch(function () { /* the next one */ });
+  }
+
   // ---------- 1: slots ----------
+  var FILAMENT = {
+    empty: 'No filament at the IFS',
+    strand: 'Spool run out: its end is past the IFS, the rest is still in the toolhead',
+    gone: 'Run out: no filament at the IFS or in the toolhead'
+  };
   function renderSlots() {
     var html = S.state.slots.map(function (s) {
       var col = s.color ? '#' + s.color : 'transparent';
@@ -97,15 +133,20 @@
             k === 'temp' ? s.saved.temp + ' °C' : k === 'retract' ? 'retract ' + s.saved.retract + ' mm' :
             'max ' + s.saved.max_flow + ' mm³/s'; }).join(', ')
         : 'Not tuned yet') : 'No material set';
+      var there = s.filament === 'ok' || s.filament === 'strand';
       return '<button class="slot' + (S.slot === s.n ? ' sel' : '') + '" data-slot="' + s.n + '"' +
         (s.material ? '' : ' disabled') + '>' +
         '<span class="swatch" style="background:' + esc(col) + '"></span>' +
         '<span class="sl-n">Slot ' + s.n + (s.loaded ? ' · loaded' : '') + '</span>' +
-        '<b>' + esc(s.material || 'empty') + '</b>' +
+        '<b>' + esc(s.material || (there ? 'unknown' : 'empty')) + '</b>' +
+        (FILAMENT[s.filament] && (s.material || s.loaded) ?
+          '<span class="small warn">' + FILAMENT[s.filament] + '</span>' : '') +
         (name ? '<span class="small">' + esc(name) + '</span>' : '') +
         '<span class="small muted">' + note + '</span>' +
         (s.material ? '<span class="small">' + printerSets(s.saved || {}) + '</span>' : '') + '</button>';
     }).join('');
+    if (html === S.slotsHtml) return;   // a tap on them isn't lost to a refresh
+    S.slotsHtml = html;
     $('slots').innerHTML = html;
     Array.prototype.forEach.call($('slots').querySelectorAll('.slot'), function (b) {
       b.onclick = function () { pickSlot(Number(b.dataset.slot)); };
@@ -231,6 +272,8 @@
     $('next-btn').textContent = t === 'first_layer' ?
       (S.i + 1 < S.tests.length ? 'Save this Z offset, next' : 'Save this Z offset') :
       'Use this, next';
+    S.started = null;
+    renderPrint();
     show('step-test', true);
     $('step-test').scrollIntoView({behavior: 'smooth'});
   }
@@ -248,16 +291,25 @@
       var l = r.layout;
       $('confirm-text').innerHTML = 'Print <code>' + esc(r.filename) + '</code> from slot ' + S.slot +
         ': nozzle ' + l.temp + ' °C, bed ' + l.bed + ' °C. The printer heats, homes and purges as for ' +
-        'any print. Check the bed is clear and the slot has filament.';
+        'any print. It needs about ' + (l.filament_mm / 1000).toFixed(2) + ' m of filament. ' +
+        'Check the bed is clear.';
+      // no start that would stop at once; the drawing below still works
+      $('confirm-warn').textContent = r.block || r.warning;
+      show('confirm-warn', !!(r.block || r.warning));
+      show('confirm-yes', !r.block);
+      $('confirm-no').textContent = r.block ? 'Close' : 'Not now';
       show('confirm', true);
       showPick();
     }).catch(function (e) { say(e.message, 'error'); });
   }
   function doPrint() {
     show('confirm', false);
+    say('Starting the test. If the slot has to be loaded first, this takes a few minutes.');
     api('test', testBody(true)).then(function (r) {
       S.layout = r.layout;
+      S.started = {file: r.filename, at: Date.now(), over: false};
       say('Printing ' + r.filename + '. When it has finished and cooled, pick the best one below.', 'ok');
+      refresh();
     }).catch(function (e) { say(e.message, 'error'); });
   }
 
@@ -267,7 +319,8 @@
     show('pick', true);
     var help = {lines: 'Lines are numbered from the front (1 is nearest you); every fifth has a short mark on its left.',
                 tiles: 'Seen from above, front at the bottom: tile 1 is the front left one (a short line in front of it).',
-                bands: 'Bands are counted from the bottom (1 is on the bed).'};
+                bands: 'Bands are counted from the bottom (1 is on the bed).' +
+                  (l.marks_every ? ' Band ' + l.marks_every + ' stands out on the narrow post, to count by.' : '')};
     $('pick-help').textContent = help[l.kind] + ' Tap the best one.';
     $('pick-art').innerHTML = drawPick(l);
     Array.prototype.forEach.call($('pick-art').querySelectorAll('[data-v]'), function (el) {
@@ -308,6 +361,8 @@
           '<path d="M40,' + y + ' H260" class="ln"/>' +
           '<text x="268" y="' + (y + 4) + '" font-size="10">' + fmt(t, it.value) + '</text></g>';
       }
+      // the strip that joins their ends
+      if (l.edge) out += '<rect x="259" y="8" width="6" height="' + (h - 16) + '" class="edge"/>';
     } else if (l.kind === 'tiles') {
       var cols = l.cols, rows = Math.ceil(l.items.length / cols), sz = 86, gap = 14;
       h = rows * (sz + gap) + 10;
@@ -326,14 +381,24 @@
       h = 10 + l.items.length * bh + 12;
       for (i = 0; i < l.items.length; i++) {
         var bd = l.items[i], by = h - 12 - (i + 1) * bh;
-        out += '<g class="pk" data-v="' + bd.value + '"><rect x="60" y="' + by + '" width="60" height="' + (bh - 2) +
-          '" class="tile"/><rect x="160" y="' + by + '" width="60" height="' + (bh - 2) + '" class="tile"/>' +
+        out += '<g class="pk" data-v="' + bd.value + '">' + (t === 'temperature' ? tempBand(by, bh - 2, bd.n % l.marks_every === 0) :
+          '<rect x="60" y="' + by + '" width="60" height="' + (bh - 2) +
+          '" class="tile"/><rect x="160" y="' + by + '" width="60" height="' + (bh - 2) + '" class="tile"/>') +
           '<text x="20" y="' + (by + 15) + '" font-size="11">' + bd.n + '</text>' +
           '<text x="236" y="' + (by + 15) + '" font-size="11">' + fmt(t, bd.value) + '</text></g>';
       }
       out += '<rect x="50" y="' + (h - 12) + '" width="180" height="6" class="base"/>';
     }
     return '<svg class="pickart" viewBox="0 0 ' + w + ' ' + h + '">' + out + '</svg>';
+  }
+  // one band of the temperature tower from the front: the leaning post,
+  // the gap for strings, two posts with the bridge between them
+  function tempBand(y, h, mark) {
+    var b = y + h;
+    return '<rect x="50" y="' + y + '" width="180" height="' + h + '" fill="transparent"/>' +
+      '<path class="tile" d="M66,' + b + ' H92 V' + y + ' H54 v4 z"/>' +
+      '<path class="tile" d="M138,' + y + ' H' + (mark ? 219 : 212) + ' v5 L212,' + (b - 4) + ' V' + b +
+      ' h-13 V' + (y + 4) + ' h-33 V' + b + ' H138 z"/>';
   }
   // the printed ones a typed value lies between: [below, above]
   function between(items, v) {
@@ -501,7 +566,7 @@
   function load() {
     return Promise.all([api('state'), api('records')]).then(function (res) {
       S.state = res[0];
-      renderChips(); renderSlots(); renderZ(); renderRetraction(); renderSaved(res[1].records);
+      renderChips(); renderSlots(); renderPrint(); renderZ(); renderRetraction(); renderSaved(res[1].records);
     }).catch(function (e) { say(e.message, 'error'); });
   }
 
@@ -523,5 +588,7 @@
   $('retract-on').onchange = switchRetraction;
   $('z-btn').onclick = startZ;
   $('orca-btn').onclick = orca;
+  setInterval(refresh, 4000);
+  document.addEventListener('visibilitychange', refresh);
   load();
 })();

@@ -17,7 +17,10 @@
 #                                          range?, start?}: makes the test
 #                                          print, uploads it to gcodes/
 #                                          kiln-edge/, starts it with
-#                                          start: true (only when idle)
+#                                          start: true (only when idle
+#                                          and with filament; the answer's
+#                                          block says why it can't start,
+#                                          warning what to know first)
 #   POST /server/kiln_edge/save           {slot, values, tests,
 #                                          webslicer?: bool}: saves the
 #                                          results for the slot's filament
@@ -72,7 +75,7 @@ WEB = {"ui": ("index.html", "text/html; charset=utf-8"),
        "app.js": ("app.js", "application/javascript; charset=utf-8"),
        "art.js": ("art.js", "application/javascript; charset=utf-8"),
        "style.css": ("style.css", "text/css; charset=utf-8")}
-CFG_KEYS = ("extruder", "printer", "heater_bed", "firmware_retraction")
+CFG_KEYS = ("extruder", "printer", "heater_bed", "firmware_retraction", "ifs")
 HELIX_NS, HELIX_KEY = "helix-screen", "pressure_advance"
 WEBSLICER_NS, WEBSLICER_KEY = "webslicer", "tune"
 IDLE = ("standby", "complete", "cancelled", "error")
@@ -278,28 +281,35 @@ class KilnEdge:
         body = web_request.get_args()
         st = await self._status()
         if service.is_printing(st):
-            raise self.server.error("A print is running: finish or cancel it first", 409)
+            raise self.server.error(
+                "A print is paused: resume or cancel it first"
+                if st["print_stats"]["state"] == "paused" else
+                "A print is running: finish or cancel it first", 409)
         try:
             fname, text, layout = service.make_test(
                 st, self.cfg, body, await self._retraction_on())
         except (service.ServiceError, store.StoreError) as e:
             raise self.server.error(str(e), 400)
+        slot = int(body.get("slot"))
+        block, warning = service.filament_check(st, self.cfg, slot, layout["filament_mm"])
+        start = bool(body.get("start"))
+        if start and block:
+            raise self.server.error(block, 409)
         path = os.path.join(self.gcodes_dir, fname)
         await asyncio.get_running_loop().run_in_executor(None, write_atomic, path, text)
-        start = bool(body.get("start"))
         if start:
             ps = (st.get("print_stats") or {}).get("state")
             if ps not in IDLE:
                 raise self.server.error("The printer is busy (%s)" % ps, 409)
             if service.ifs_busy(st):
                 raise self.server.error("The IFS is busy: wait for it to finish", 409)
-            sl = service.slots(st).get(int(body.get("slot"))) or {}
-            load = service.load_first(st, int(body.get("slot")), sl.get("temp") or 220)
+            sl = service.slots(st).get(slot) or {}
+            load = service.load_first(st, slot, sl.get("temp") or 220)
             if load:
                 await self._gcode(load)
             await self._gcode('SDCARD_PRINT_FILE FILENAME="%s"' % fname)
         return {"filename": fname, "layout": layout, "started": start,
-                "lines": text.count("\n")}
+                "block": block, "warning": warning, "lines": text.count("\n")}
 
     async def _save(self, web_request: WebRequest) -> Dict[str, Any]:
         body = web_request.get_args()

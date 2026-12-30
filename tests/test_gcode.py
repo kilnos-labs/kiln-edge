@@ -2,6 +2,7 @@
 """The test prints: every move on the bed, the heaters inside their limits,
 the swept values right, the start and end as Kiln's slicer profiles make
 them."""
+import math
 import os
 import re
 import unittest
@@ -144,6 +145,212 @@ class Temperatures(unittest.TestCase):
         self.assertEqual(g.Job(1, "PLA", temp=205, values={"temp": 215}).temp, 215)
         self.assertEqual(g.Job(1, "PLA").temp, 210)
         self.assertEqual(g.Job(1, "PLA", temp=400, max_temp=300).temp, 290)
+
+
+def moves(text):
+    """(x0, y0, x1, y1, z, E or None for a travel, F mm/s) per G1 X line."""
+    out, x, y, z = [], None, None, 0.0
+    for ln in text.splitlines():
+        mm = MOVE.match(ln)
+        if not mm:
+            continue
+        if mm.group("z"):
+            z = float(mm.group("z"))
+        if mm.group("x"):
+            nx, ny = float(mm.group("x")), float(mm.group("y"))
+            out.append((x, y, nx, ny, z, float(mm.group("e")) if mm.group("e") else None,
+                        int(mm.group("f")) / 60.0))
+            x, y = nx, ny
+    return out
+
+
+def distance(px, py, seg):
+    """From a point to a move's line."""
+    x0, y0, x1, y1 = seg[:4]
+    n = (x1 - x0) ** 2 + (y1 - y0) ** 2
+    t = min(1.0, max(0.0, ((px - x0) * (x1 - x0) + (py - y0) * (y1 - y0)) / n)) if n else 0.0
+    return math.hypot(px - x0 - t * (x1 - x0), py - y0 - t * (y1 - y0))
+
+
+def points(seg, step=0.4):
+    n = max(1, int(math.hypot(seg[2] - seg[0], seg[3] - seg[1]) / step))
+    return [(seg[0] + (seg[2] - seg[0]) * i / n, seg[1] + (seg[3] - seg[1]) * i / n)
+            for i in range(n + 1)]
+
+
+class Extrusion(unittest.TestCase):
+    def test_amounts_are_the_lines_own(self):
+        # tower and pressure advance: every line has its section's filament,
+        # and nothing melts faster than the family's safe flow
+        for test in ("temperature", "pressure_advance"):
+            for mat in ("PLA", "ABS", "TPU"):
+                for noz in NOZZLES:
+                    job = g.Job(1, mat, noz)
+                    wd, h = g.line_width(noz), g.layer_height(noz)
+                    for x0, y0, x1, y1, _z, e, v in moves(g.make(test, job)[0]):
+                        if e is None:
+                            continue
+                        length = math.hypot(x1 - x0, y1 - y0)
+                        self.assertAlmostEqual(e, g.extrusion(length, wd, h), delta=0.0005)
+                        self.assertLessEqual(v * wd * h, job.safe_flow() + 1e-6)
+
+    def test_travels_miss_what_is_printed(self):
+        # down at the layer, a travel crosses nothing printed in that layer,
+        # apart from the line it leaves or the one it goes to
+        for test in ("temperature", "pressure_advance"):
+            for noz in NOZZLES:
+                wd, h = g.line_width(noz), g.layer_height(noz)
+                printed, layer, crossed = [], None, []
+                for mv in moves(g.make(test, g.Job(1, "PLA", noz))[0]):
+                    if mv[5] is not None:
+                        if mv[4] != layer:
+                            printed, layer = [], mv[4]
+                        printed.append(mv)
+                    elif mv[4] == layer and mv[0] is not None:
+                        for px, py in points(mv):
+                            if min(math.hypot(px - mv[0], py - mv[1]),
+                                   math.hypot(px - mv[2], py - mv[3])) > 2 * wd \
+                                    and any(distance(px, py, s) < wd / 2 for s in printed):
+                                crossed.append(mv)
+                                break
+                    if len(printed) > 400:
+                        break       # two bands of the tower are enough
+                self.assertEqual(crossed, [], (test, noz))
+
+
+class TemperatureTower(unittest.TestCase):
+    def bands(self, noz, mat="PLA"):
+        """(the lines per layer height, layout, layers in a band)"""
+        text, lay = g.temperature(g.Job(1, mat, noz))
+        layers = {}
+        for mv in moves(text):
+            if mv[5] is not None:
+                layers.setdefault(round(mv[4], 3), []).append(mv)
+        per = int(round(lay["band_mm"] / g.layer_height(noz)))
+        self.assertEqual(len(layers), 1 + per * len(lay["items"]))
+        return [layers[z] for z in sorted(layers)], lay, per
+
+    def test_prints_without_supports(self):
+        # every line rests on the layer below (at least a third of its
+        # width), except the bridges of a band's first solid layer: across
+        # the inside of a post, and 12 mm from post to post
+        for noz in NOZZLES:
+            wd = g.line_width(noz)
+            layers, _lay, per = self.bands(noz)
+            longest = 0.0
+            for i in range(1, 1 + 6 * per):   # the marked fifth band and the next
+                below = layers[i - 1]
+                bridge = (i - 1) % per == per - 2
+                if bridge and i > per:
+                    continue    # the same in every band
+                for seg in layers[i]:
+                    run = 0.0
+                    pts = points(seg)
+                    step = math.hypot(seg[2] - seg[0], seg[3] - seg[1]) / (len(pts) - 1)
+                    held = [any(distance(px, py, s) <= wd * 0.67 for s in below) for px, py in pts]
+                    if not bridge:
+                        self.assertTrue(all(held), (noz, i, seg))
+                        continue
+                    self.assertTrue(held[0] and held[-1], (noz, i, seg))
+                    for ok in held:
+                        run = 0.0 if ok else run + step
+                        longest = max(longest, run)
+            self.assertGreater(longest, 9.0, noz)
+            self.assertLess(longest, 12.5, noz)
+
+    def test_lip_gap_and_bridge_in_every_band(self):
+        for noz in NOZZLES:
+            layers, lay, per = self.bands(noz)
+            for b in range(len(lay["items"])):
+                rows = layers[1 + b * per:1 + (b + 1) * per]
+                left = [min(min(s[0], s[2]) for s in r) for r in rows]
+                right = [max(max(s[0], s[2]) for s in r) for r in rows]
+                self.assertAlmostEqual(left[0], 85.0)
+                self.assertAlmostEqual(left[-1], 85.0 - g.lean(5.0), 2)
+                self.assertGreater(left[0] - left[-1], 4.0)
+                # a mark on the fifth band, to count by
+                self.assertAlmostEqual(max(right), 144.0 if b % 5 == 4 else 142.0)
+                for i, r in enumerate(rows):
+                    # nothing is ever printed in the gap the strings show in
+                    self.assertFalse([s for s in r if max(s[0], s[2]) > 95.01
+                                      and min(s[0], s[2]) < 114.99], (noz, b, i))
+                    across = [s for s in r if min(s[0], s[2]) < 125 and max(s[0], s[2]) > 137]
+                    self.assertEqual(bool(across), i >= per - 2, (noz, b, i))
+
+    def test_speed_and_fan(self):
+        for mat, fans in (("PLA", [0, 255, 0]), ("ABS", [0, 40] + [204, 40] * 9 + [0])):
+            for noz in NOZZLES:
+                job = g.Job(1, mat, noz)
+                text, lay = g.temperature(job)
+                seen = [int(x) for x in re.findall(r"^M106 S(\d+)", text, re.M)]
+                self.assertEqual(seen, fans, (mat, noz))
+                layers, _, per = self.bands(noz, mat)
+                for i, r in enumerate(layers[1:1 + per]):
+                    t = sum(math.hypot(s[2] - s[0], s[3] - s[1]) / s[6] for s in r)
+                    self.assertGreater(t, 5.0, (mat, noz, i))   # time to cool
+                    if i >= per - 2:
+                        self.assertLessEqual(max(s[6] for s in r), 25.0)
+                    for s in r:
+                        if s[0] == s[2] and s[0] < 86:   # the overhanging side
+                            self.assertLessEqual(s[6], 25.0 if i >= per - 2 else 20.0)
+
+
+class PressureAdvanceEdge(unittest.TestCase):
+    def test_joins_every_line_at_its_end(self):
+        for noz in NOZZLES:
+            wd, h = g.line_width(noz), g.layer_height(noz)
+            text, lay = g.pressure_advance(g.Job(1, "PLA", noz))
+            e0, e1 = lay["edge"]
+            self.assertAlmostEqual(e1 - e0 + wd, 2.0, delta=0.35)
+            lines = [m for m in moves(text) if m[5] is not None]
+            strip = [m for m in lines if m[0] == m[2] and m[0] >= e0 - 1e-6]
+            xs = sorted({m[0] for m in strip})
+            self.assertEqual((xs[0], xs[-1]), (e0, e1))
+            for a, b in zip(xs, xs[1:]):
+                self.assertAlmostEqual(b - a, g.line_spacing(wd, h), 2)
+            fy0, fy1 = lay["frame"][1], lay["frame"][3]
+            for it in lay["items"]:
+                own = [m for m in lines if m[1] == m[3] == it["y"] and m[0] >= lay["x"][0]]
+                self.assertEqual([m[0] for m in own] + [own[-1][2]],
+                                 [60.0, 80.0, 140.0, 160.0])
+                self.assertTrue(fy0 < it["y"] < fy1)
+                # touches the strip at its very end only: the round end of
+                # the line, half a width, lies in it; the measured part
+                # (speed changes at 80 and 140 mm) is 19 mm and more away
+                self.assertAlmostEqual(e0 - own[-1][2], wd / 2, 3)
+                self.assertGreater(e0 - wd / 2 - lay["slow"][1], 19.0)
+            for m in strip:
+                self.assertTrue(fy0 <= min(m[1], m[3]) and max(m[1], m[3]) <= fy1)
+            # the strip lies before the first line ends in it
+            self.assertLess(max(lines.index(m) for m in strip),
+                            min(i for i, m in enumerate(lines) if m[2] == 160.0))
+
+    def test_marks_hang_on_the_frame(self):
+        for noz in NOZZLES:
+            wd = g.line_width(noz)
+            text, lay = g.pressure_advance(g.Job(1, "PLA", noz))
+            marks = [m for m in moves(text) if m[5] is not None and m[2] == 57.0]
+            self.assertEqual(len(marks), len(lay["items"]) // 5)
+            for m in marks:
+                self.assertAlmostEqual(m[0], lay["frame"][0] + wd / 2, 2)
+
+
+class Strand(unittest.TestCase):
+    def test_own_tool(self):
+        # empty at the IFS: only the slot's own tool passes IFS_MAP_TOOL
+        text, _ = g.pressure_advance(g.Job(3, "PLA", strand=True))
+        lines = text.splitlines()
+        self.assertIn("IFS_MAP_TOOL TOOL=2 SLOT=3", lines)
+        self.assertRegex(text, r"(?m)^PRINT_START BED=60 EXTRUDER=210 TOOL=2$")
+        # Happy Hare: no map either way
+        text, _ = g.pressure_advance(g.Job(3, "PLA", strand=True, engine="mmu"))
+        self.assertNotIn("TOOL=", text)
+
+    def test_filament_used(self):
+        for test in m.TESTS:
+            text, _ = g.make(test, g.Job(1, "PLA"))
+            lines = sum(mv[5] or 0 for mv in moves(text))
+            self.assertAlmostEqual(g.filament_used(text), lines + g.START_MM, 3)
 
 
 class Values(unittest.TestCase):

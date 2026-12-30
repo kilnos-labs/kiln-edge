@@ -224,6 +224,49 @@ class Component(unittest.TestCase):
         self.assertTrue(r["started"])
         self.assertEqual(self.kl.gcode, ['SDCARD_PRINT_FILE FILENAME="%s"' % r["filename"]])
 
+    def test_spool_run_out(self):
+        # slot 2 empty at the IFS, its strand in the toolhead: a short test
+        # is made for the slot's own tool, with a warning; a long one, or one
+        # of an empty slot, never starts (goldfinv's log: it stopped at once)
+        self.status["ifs"].update(connected=True, loaded_channels=[1], loaded_source="kiln")
+        self.status["filament_switch_sensor toolhead"] = {"enabled": True, "filament_detected": True}
+        self.status["configfile"]["settings"]["ifs"] = {"load_length": 1000.0}
+        run(self.server.events["server:klippy_ready"]())
+        self.kl.gcode.clear()
+        r = self.call("test", {"slot": 2, "test": "pressure_advance", "start": True})
+        self.assertEqual((r["started"], r["block"]), (True, ""))
+        self.assertIn("run out", r["warning"])
+        with open(os.path.join(self.tmp, "gcodes", r["filename"])) as f:
+            self.assertIn("IFS_MAP_TOOL TOOL=1 SLOT=2", f.read())
+        self.assertEqual(self.kl.gcode, ['SDCARD_PRINT_FILE FILENAME="%s"' % r["filename"]])
+        self.kl.gcode.clear()
+        for why, change in (("needs about", {}), ("empty at the IFS", {"channel": 1, "loaded_channels": [1]})):
+            self.status["ifs"].update(change)
+            # still made, for the drawing to pick from after a print
+            r = self.call("test", {"slot": 2, "test": "flow"})
+            self.assertIn(why, r["block"])
+            self.assertTrue(r["layout"]["items"])
+            with self.assertRaises(ServerError) as e:
+                self.call("test", {"slot": 2, "test": "flow", "start": True})
+            self.assertEqual(e.exception.status_code, 409)
+            self.assertIn(why, str(e.exception))
+        self.assertEqual(self.kl.gcode, [])
+
+    def test_next_test_starts_after_a_finished_one(self):
+        # nothing in the plugin holds the printer between two tests: a
+        # finished, cancelled or stopped print is as good as none
+        for state in ("complete", "cancelled", "error", "standby"):
+            self.status["print_stats"] = {"state": state, "message": "",
+                                          "filename": "kiln-edge/slot2-petg-pressure_advance.gcode"}
+            self.assertFalse(self.call("state")["printing"])
+            self.assertTrue(self.call("test", {"slot": 2, "test": "flow", "start": True})["started"])
+        self.assertEqual(len(self.kl.gcode), 4)
+        self.status["print_stats"]["state"] = "paused"
+        self.assertEqual(self.call("state")["print"]["state"], "paused")
+        with self.assertRaises(ServerError) as e:
+            self.call("test", {"slot": 2, "test": "flow", "start": True})
+        self.assertIn("paused", str(e.exception))
+
     def test_refused_while_busy(self):
         self.status["print_stats"]["state"] = "printing"
         with self.assertRaises(ServerError) as e:

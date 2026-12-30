@@ -20,7 +20,10 @@ sys.path.insert(0, os.path.join(PLUGIN, "python"))
 from kiln_edge_lib import service, store  # noqa: E402
 
 STATUS = {
-    "ifs": {"channel": 2, "inserted": [1, 1, 1, 0], "colors": ["", "", "", ""], "busy": False},
+    "ifs": {"channel": 2, "inserted": [1, 1, 1, 0], "colors": ["", "", "", ""], "busy": False,
+            # slot 2's spool has run out, its strand is in the toolhead; slot 3 is empty
+            "connected": True, "loaded_channels": [1], "loaded_source": "kiln"},
+    "filament_switch_sensor toolhead": {"enabled": True, "filament_detected": True},
     "ifs_materials": {"slots": {
         "1": {"type": "PLA", "color": "#E8E8E8", "temp": 210, "bed_temp": 60},
         "2": {"type": "PETG", "color": "#2F80ED", "temp": 240, "vendor": "Acme",
@@ -37,7 +40,8 @@ STATUS = {
     "firmware_retraction": {"retract_length": 0.7},
     "gcode_macro _KILN_EDGE_RETRACT": {"last": -1, "held": 0},
 }
-CFG = {"extruder": {"pressure_advance": 0.04, "max_temp": 350}, "printer": {"max_velocity": 600},
+CFG = {"ifs": {"load_length": 1000},
+       "extruder": {"pressure_advance": 0.04, "max_temp": 350}, "printer": {"max_velocity": 600},
        "firmware_retraction": {"retract_length": 0.7, "retract_speed": 35}}
 DB = {store.NAMESPACE: {}, store.PRINTER_NAMESPACE: {}}
 WEB = {"ui": ("index.html", "text/html"), "app.js": ("app.js", "application/javascript"),
@@ -103,12 +107,22 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if name == "test":
                 fn, text, layout = service.make_test(STATUS, CFG, body, retraction_on())
+                block, warning = service.filament_check(STATUS, CFG, int(body["slot"]),
+                                                        layout["filament_mm"])
+                start = bool(body.get("start"))
+                if start and block:
+                    return self.fail(block, 409)
+                if start:   # "prints" until print_state is posted
+                    STATUS["print_stats"] = {"state": "printing", "filename": fn, "message": ""}
                 path = os.path.join(OUT, fn)
                 os.makedirs(os.path.dirname(path), exist_ok=True)
                 with open(path, "w") as f:
                     f.write(text)
-                return self.ok({"filename": fn, "layout": layout,
-                                "started": bool(body.get("start")), "lines": text.count("\n")})
+                return self.ok({"filename": fn, "layout": layout, "block": block,
+                                "warning": warning, "started": start, "lines": text.count("\n")})
+            if name == "print_state":   # only here: {state, message}
+                STATUS["print_stats"].update(body)
+                return self.ok({})
             if name == "save":
                 sl = service.slots(STATUS)[int(body["slot"])]
                 key = store.save_key(sl)

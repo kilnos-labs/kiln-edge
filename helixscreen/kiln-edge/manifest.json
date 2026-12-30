@@ -1,7 +1,7 @@
 {
   "id": "kiln-edge",
   "name": "Kiln Edge",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "author": "djvalic",
   "description": "Shows in a slot's menu what the printer sets when that filament is loaded: the retraction and pressure advance tuned with Kiln Edge.",
   "helix_version": ">=1.2.0-beta.1",

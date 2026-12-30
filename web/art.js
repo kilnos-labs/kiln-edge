@@ -31,6 +31,7 @@
     var b = '<rect x="0" y="0" width="300" height="120" rx="8" fill="' + C.bed + '"/>';
     b += '<path d="M30,40 H90" stroke="' + C.muted + '" stroke-width="2" stroke-dasharray="3 3"/>';
     b += draw('pa1', 'M30,60 H80 L230,60 H270', C.fil, 6);
+    b += '<path d="M274,20 V100" stroke="' + C.fil + '" stroke-width="7" opacity=".6"/>';
     b += label(55, 90, 'slow', C.muted) + label(155, 90, 'fast', C.muted) + label(250, 90, 'slow', C.muted);
     b += nozzle('pa1');
     return svg(300, 120, b, 'anim');
@@ -113,20 +114,48 @@
     b += label(150, 20, text, C.muted);
     return svg(300, 160, b, 'anim');
   }
-  function tempExamples() {
-    var b = '<rect x="0" y="0" width="300" height="150" rx="8" fill="' + C.bed + '"/>';
-    // too hot: droopy, stringy, shiny
-    b += '<path d="M20,120 h70 v-70 q-35,-10 -70,0 z" fill="' + C.fil + '"/>';
-    b += '<path d="M30,60 q10,20 0,40 M60,58 q-8,25 5,50" stroke="#ffd0a0" stroke-width="1.5" fill="none"/>';
-    b += label(55, 140, 'Too hot: sags', C.bad);
-    b += '<rect x="115" y="50" width="70" height="70" fill="' + C.fil + '"/>';
-    b += label(150, 140, 'Right: sharp', C.good);
-    // too cold: layers split, rough
-    b += '<rect x="210" y="50" width="70" height="70" fill="' + C.fil + '"/>';
-    for (var i = 0; i < 6; i++) {
-      b += '<path d="M210,' + (60 + i * 11) + ' h' + (30 + (i * 13) % 40) + '" stroke="' + C.bed + '" stroke-width="2"/>';
+  // one post that leans out, a gap, two posts with a bridge: from the front
+  function tempPost(x, y, h, sag, col) {
+    // the leaning post's band: its lip curls up when too hot
+    return '<path d="M' + x + ',' + (y + h) + ' h22 v-' + h + ' h-32 ' +
+      (sag ? 'q-4,-4 -5,-5 q0,8 5,9' : 'v4') + ' z" fill="' + (col || C.fil) + '"/>';
+  }
+  function tempPrint() {
+    var b = '<rect x="0" y="0" width="300" height="160" rx="8" fill="' + C.bed + '"/>', i, y;
+    b += '<rect x="50" y="142" width="200" height="6" fill="' + C.fil + '" opacity=".7"/>';
+    for (i = 0; i < 5; i++) {
+      y = 142 - (i + 1) * 22;
+      b += '<g class="grow" style="animation-delay:' + (i * 0.6) + 's" opacity="' + (0.55 + i * 0.09).toFixed(2) + '">' +
+        tempPost(76, y, 22) +
+        '<path d="M150,' + y + ' h80 v22 h-16 v-17 h-36 v17 h-28 z" fill="' + C.fil + '"/></g>';
     }
-    b += label(245, 140, 'Too cold: splits', C.bad);
+    b += label(150, 16, '5 °C cooler every band', C.muted);
+    b += label(34, 70, 'lip', C.muted) + label(124, 70, 'strings', C.muted) + label(196, 157, 'bridge', C.muted);
+    return svg(300, 160, b, 'anim');
+  }
+  function tempExamples() {
+    function one(x, kind) {
+      var s = tempPost(x + 12, 46, 56, kind === 'hot'), i;
+      // the bridge, seen from the front between its two posts
+      s += '<path d="M' + (x + 52) + ',46 h38 v56 h-7 v-46 ' +
+        (kind === 'hot' ? 'q-10,16 -20,0' : 'h-20') + ' v46 h-11 z" fill="' + C.fil + '"/>';
+      if (kind === 'hot') {
+        for (i = 0; i < 3; i++) {
+          s += '<path d="M' + (x + 34) + ',' + (60 + i * 13) + ' q9,' + (6 + i * 2) + ' 18,0" stroke="#ffd0a0" stroke-width="1" fill="none"/>';
+        }
+      }
+      if (kind === 'cold') {
+        for (i = 0; i < 5; i++) {
+          s += '<path d="M' + (x + 12) + ',' + (58 + i * 9) + ' h' + (10 + (i * 7) % 12) + ' M' + (x + 52) + ',' + (62 + i * 9) +
+            ' h9" stroke="' + C.bed + '" stroke-width="2"/>';
+        }
+      }
+      return s;
+    }
+    var b = '<rect x="0" y="0" width="300" height="150" rx="8" fill="' + C.bed + '"/>';
+    b += one(4, 'hot') + label(50, 122, 'Too hot: lip curls,', C.bad) + label(50, 136, 'bridge sags, strings', C.bad);
+    b += one(104, 'good') + label(150, 122, 'Right: clean lip,', C.good) + label(150, 136, 'straight bridge', C.good);
+    b += one(204, 'cold') + label(250, 122, 'Too cold: dull,', C.bad) + label(250, 136, 'layers split', C.bad);
     return svg(300, 150, b);
   }
   function retractExamples() {
@@ -216,11 +245,11 @@
   window.EdgeArt = {
     first_layer: {print: zPrint, look: zExamples,
                   how: 'Nine squares of one layer, each at a different Z offset: tile 1 (front left, a short line in front of it) furthest from the bed, tile 9 closest. Run a finger over them when cool. Pick the one where the lines are flat and joined with no gaps, and the surface is smooth without ridges, rough patches or see-through thin spots. Between two, take the further one.'},
-    temperature: {print: function () { return towerPrint('two pillars, 5 °C cooler every band'); },
+    temperature: {print: tempPrint,
                   look: tempExamples,
-                  how: 'Pick the band with sharp corners, no strings or sagging, and layers that hold together when you try to break them.'},
+                  how: 'Hottest at the bottom. Compare the bands in three places: the lip that leans out on the left (its underside smooth, its corners not curled up), the gap in the middle (no strings), and the small bridge on the right (straight, no threads hanging down). Too cold shows as dull, rough walls and layers that split when you bend the tower. Of the bands that look clean, take the hotter one: its layers hold better.'},
     pressure_advance: {print: paPrint, look: paExamples,
-                  how: 'Each line goes slow, fast, slow with a different value. Pick the line that stays the same width all along: no blob or thin start where it speeds up, no gap or bulge where it slows.'},
+                  how: 'Each line goes slow, fast, slow with a different value. Pick the line that stays the same width all along: no blob or thin start where it speeds up, no gap or bulge where it slows. Judge the lines on the bed; the strip on the right joins them all, so lift it there and they come off in one piece.'},
     flow: {print: flowPrint, look: flowExamples,
                   how: 'Look at the top of each square with a light from the side. Pick the smoothest one: no gaps between lines, no raised ridges. Tile 1 is the front left one (a short line in front of it).'},
     retraction: {print: function () { return towerPrint('two pillars, a longer retraction every band'); },

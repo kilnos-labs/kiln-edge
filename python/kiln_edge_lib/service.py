@@ -16,13 +16,16 @@ MMU_FIELDS = ["gate", "filament", "action", "num_gates", "gate_status",
               "gate_filament_name", "gate_spool_id"]
 
 STATUS_OBJECTS = {
-    "ifs": ["channel", "inserted", "colors", "busy", "connected", "tool_map"],
+    "ifs": ["channel", "inserted", "colors", "busy", "connected", "tool_map",
+            "loaded_channels", "loaded_source", "tune"],
+    # with the IFS: is there filament in the toolhead
+    "filament_switch_sensor toolhead": ["enabled", "filament_detected"],
     "ifs_materials": None,
     # Happy Hare driving the IFS instead of Kiln's [ifs] (its own status;
     # printer.ifs and printer.ifs_materials are not there then)
     "mmu": MMU_FIELDS,
     "ad5x_nozzle": ["size"],
-    "print_stats": ["state", "filename"],
+    "print_stats": ["state", "filename", "message"],
     "extruder": ["pressure_advance", "temperature", "target"],
     "ad5x_plugins": ["enabled", "api_version", "host"],
     "gcode_macro _KILN_EDGE_APPLY": None,
@@ -92,6 +95,83 @@ def ifs_busy(status):
     if eng == "mmu":
         return str(status["mmu"].get("action") or "Idle") != "Idle"
     return False
+
+
+def at_ifs(status, n):
+    """Filament of slot n at the IFS: True, False, or None when not known
+    (no answer from the IFS, Happy Hare's gate status unknown)."""
+    eng = engine(status)
+    if eng == "ifs":
+        there = status["ifs"].get("loaded_channels")
+        if there is None or status["ifs"].get("connected") is False:
+            return None
+        return n in there
+    if eng == "mmu":
+        gates = status["mmu"].get("gate_status") or []
+        known = _num(gates[n - 1], int) if n - 1 < len(gates) else -1
+        return None if known < 0 else known > 0
+    return None
+
+
+def head_empty(status):
+    """The toolhead sensor is on and sees no filament."""
+    head = status.get("filament_switch_sensor toolhead") or {}
+    return bool(head.get("enabled")) and head.get("filament_detected") is False
+
+
+def on_strand(status, n):
+    """Slot n's spool has run out (its end is past the IFS), the rest of
+    its filament is still in the toolhead."""
+    return loaded_slot(status) == n and at_ifs(status, n) is False and not head_empty(status)
+
+
+NOZZLE_MM = 50.0   # from the toolhead sensor down to the nozzle, about
+
+
+def strand_max(status, cfg, n):
+    """The most (mm) that can be left of a strand whose end has passed the
+    IFS: the slot's way to the toolhead (measured by the IFS tuning, else
+    [ifs] load_length, its upper limit). None: not known."""
+    ifs = status.get("ifs")
+    if ifs is None:
+        return None
+    way = _finite(((ifs.get("tune") or {}).get("load_dist") or {}).get(str(n))) or \
+        _finite(((cfg or {}).get("ifs") or {}).get("load_length"))
+    return way + NOZZLE_MM if way else None
+
+
+def _metres(mm):
+    return "%.2f m" % (mm / 1000.0) if mm < 1000 else "%.1f m" % (mm / 1000.0)
+
+
+def filament_check(status, cfg, n, need):
+    """(block, warning) for a test of slot n that needs need mm: block says
+    why it would stop, "" if it can start; warning what the user should
+    know first."""
+    loaded = loaded_slot(status) == n
+    if at_ifs(status, n) is not False:
+        return "", ""
+    if not loaded:
+        if engine(status) == "mmu":
+            return "", ""     # Happy Hare looks for itself when it loads
+        return "Slot %d is empty at the IFS. Put a spool in first." % n, ""
+    if head_empty(status):
+        return ("Slot %d has run out: there is no filament at the IFS and none in the "
+                "toolhead. Put a spool in first." % n), ""
+    if engine(status) == "ifs" and status["ifs"].get("loaded_source") == "adopted":
+        return ("Slot %d is empty at the IFS, and the printer only guesses that the filament "
+                "in the toolhead is from it. Put a spool in first." % n), ""
+    what = ("The spool of slot %d has run out: its end is past the IFS, and only the rest "
+            "is still in the toolhead" % n)
+    most = strand_max(status, cfg, n)
+    if most is not None and need > most:
+        return ("%s, %s at most. This test needs about %s. Put a new spool in first."
+                % (what, _metres(most), _metres(need))), ""
+    return "", ("%s%s. This test needs about %s and prints with that rest. If it ends before the "
+                "test does, the printer pauses or goes on with another slot (auto-refill), and "
+                "the test doesn't count. A new spool is safer."
+                % (what, ", %s at most, less if you have printed since" % _metres(most)
+                   if most is not None else "", _metres(need)))
 
 
 def load_first(status, n, temp):
@@ -309,6 +389,27 @@ def retraction_state(status, cfg, on):
             "by_hand": bool(_num(held, int)) and is_printing(status)}
 
 
+def print_state(status):
+    """What the printer prints now, for the page's line under a test."""
+    ps = status.get("print_stats") or {}
+    name = str(ps.get("filename") or "")
+    return {"state": str(ps.get("state") or ""), "file": name,
+            "test": name.startswith(GCODE_DIR + "/"), "message": str(ps.get("message") or "")}
+
+
+def filament_state(status, n):
+    """Where slot n's filament is: "ok", "empty", "strand" (only the rest in
+    the toolhead), "gone" (loaded last, nothing there now), "" not known."""
+    there = at_ifs(status, n)
+    if there is None:
+        return ""
+    if there:
+        return "ok"
+    if on_strand(status, n):
+        return "strand"
+    return "gone" if loaded_slot(status) == n else "empty"
+
+
 def state(status, cfg, records, z_record=None, retraction_on=False):
     """Everything the page shows at start."""
     noz = nozzle(status, cfg)
@@ -321,7 +422,7 @@ def state(status, cfg, records, z_record=None, retraction_on=False):
         fam = materials.family(s["material"]) if s["material"] else None
         key, vals = store.lookup(records, s, noz) if s["material"] else (None, {})
         exact = bool(key) and not key.startswith("type:")
-        out_slots.append(dict(s, family=fam,
+        out_slots.append(dict(s, family=fam, filament=filament_state(status, n),
                               family_title=materials.FAMILIES[fam]["title"] if fam else "",
                               saved=vals, saved_key=key, saved_exact=exact,
                               save_key=(store.save_key(s) if s["material"] else None)))
@@ -330,6 +431,7 @@ def state(status, cfg, records, z_record=None, retraction_on=False):
         "nozzle": noz,
         "slots": out_slots,
         "printing": is_printing(status),
+        "print": print_state(status),
         "ifs_busy": ifs_busy(status),
         "pressure_advance": (status.get("extruder") or {}).get("pressure_advance"),
         "default_pa": default_pa(cfg),
@@ -382,7 +484,8 @@ def make_test(status, cfg, body, retraction_on=False):
                     max_temp=_num(ext.get("max_temp"), float) or 300.0,
                     max_velocity=_num(pr.get("max_velocity"), float) or 600.0,
                     title=title, engine=engine(status) or "ifs",
-                    firmware_retraction=retraction_state(status, cfg, retraction_on)["on"])
+                    firmware_retraction=retraction_state(status, cfg, retraction_on)["on"],
+                    strand=on_strand(status, n))
     kw = {}
     if body.get("centre") is not None and test in ("flow", "temperature", "retraction"):
         kw["centre"] = _finite(body["centre"])
@@ -398,7 +501,7 @@ def make_test(status, cfg, body, retraction_on=False):
     safe = re.sub(r"[^A-Za-z0-9_-]+", "-", "%s-%s" % (material, test)).strip("-")
     fname = "%s/slot%d-%s.gcode" % (GCODE_DIR, n, safe.lower())
     layout.update(temp=job.temp, bed=job.bed, nozzle=job.nozzle, material=material,
-                  family=job.prof["family"])
+                  family=job.prof["family"], filament_mm=round(gcode.filament_used(text)))
     return fname, text, layout
 
 

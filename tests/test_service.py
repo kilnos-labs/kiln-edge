@@ -36,6 +36,89 @@ class LoadFirst(unittest.TestCase):
         self.assertEqual(sv.load_first(STATUS, 1, 215), "IFS_SWAP CHANNEL=1 TEMP=215 HOME=1")
 
 
+def ifs(channel=2, there=(1, 2, 4), head=True, **more):
+    """STATUS as the printer reports it, with the IFS's own sensors."""
+    return dict(STATUS, **{
+        "ifs": dict(STATUS["ifs"], channel=channel, connected=True, loaded_channels=list(there),
+                    **dict({"loaded_source": "kiln"}, **more)),
+        "filament_switch_sensor toolhead": {"enabled": True, "filament_detected": head}})
+
+
+class SpoolRunOut(unittest.TestCase):
+    """The loaded slot empty at the IFS, the rest of it in the toolhead."""
+
+    CFG = dict(CFG, ifs={"load_length": 1000.0})
+
+    def test_filament_state(self):
+        st = sv.state(ifs(there=(1, 4)), CFG, {})
+        self.assertEqual([s["filament"] for s in st["slots"]], ["ok", "strand", "empty", "ok"])
+        self.assertEqual(sv.filament_state(ifs(there=(1, 4), head=False), 2), "gone")
+        # no answer from the IFS, or an IFS object without the list
+        off = ifs(there=())
+        off["ifs"]["connected"] = False
+        for status in (off, STATUS, {}):
+            self.assertEqual(sv.filament_state(status, 2), "")
+            self.assertEqual(sv.filament_check(status, self.CFG, 2, 5000), ("", ""))
+        # a toolhead sensor that is off says nothing: the slot counts as there
+        st = ifs(there=(1, 4), head=False)
+        st["filament_switch_sensor toolhead"]["enabled"] = False
+        self.assertEqual(sv.filament_state(st, 2), "strand")
+
+    def test_short_test_warned_long_one_stopped(self):
+        st = ifs(there=(1, 4))
+        block, warning = sv.filament_check(st, self.CFG, 2, 130)
+        self.assertEqual(block, "")
+        for text in ("slot 2 has run out", "1.1 m at most", "about 0.13 m", "doesn't count"):
+            self.assertIn(text, warning)
+        block, warning = sv.filament_check(st, self.CFG, 2, 2400)
+        self.assertIn("needs about 2.4 m", block)
+        self.assertEqual(warning, "")
+        # the way measured by the IFS tuning wins
+        st = ifs(there=(1, 4), tune={"load_dist": {"2": 640.0}})
+        self.assertIn("0.69 m at most", sv.filament_check(st, self.CFG, 2, 130)[1])
+        self.assertTrue(sv.filament_check(st, self.CFG, 2, 700)[0])
+        # not known how much: warned only
+        block, warning = sv.filament_check(ifs(there=(1, 4)), CFG, 2, 2400)
+        self.assertEqual(block, "")
+        self.assertIn("needs about 2.4 m", warning)
+
+    def test_nothing_to_print_with(self):
+        for status, n, text in ((ifs(), 3, "Slot 3 is empty at the IFS"),
+                                (ifs(there=(1, 4), head=False), 2, "none in the toolhead"),
+                                (ifs(there=(1, 4), loaded_source="adopted"), 2, "only guesses")):
+            block, warning = sv.filament_check(status, self.CFG, n, 130)
+            self.assertIn(text, block)
+            self.assertEqual(warning, "")
+        self.assertEqual(sv.filament_check(ifs(), self.CFG, 2, 5000), ("", ""))
+
+    def test_file_uses_the_slots_own_tool(self):
+        body = {"slot": 2, "test": "pressure_advance"}
+        _, text, layout = sv.make_test(ifs(there=(1, 4)), CFG, body)
+        self.assertIn("IFS_MAP_TOOL TOOL=1 SLOT=2\n", text)
+        self.assertRegex(text, r"PRINT_START BED=\d+ EXTRUDER=\d+ TOOL=1\n")
+        self.assertTrue(60 < layout["filament_mm"] < 300)
+        for status in (ifs(), STATUS, ifs(channel=1, there=(1, 4)), ifs(there=(1, 4), head=False)):
+            self.assertIn("IFS_MAP_TOOL TOOL=0 SLOT=2\n", sv.make_test(status, CFG, body)[1])
+
+    def test_happy_hare(self):
+        st = dict(HH_STATUS, mmu=dict(HH_STATUS["mmu"], gate_status=[1, 0, 0, -1]))
+        self.assertEqual([sv.filament_state(st, n) for n in (1, 2, 3, 4)],
+                         ["ok", "strand", "empty", ""])
+        block, warning = sv.filament_check(st, CFG, 2, 130)
+        self.assertEqual(block, "")
+        self.assertIn("slot 2 has run out", warning)
+        self.assertEqual(sv.filament_check(st, CFG, 3, 130), ("", ""))   # its own check
+
+    def test_print_state(self):
+        st = dict(STATUS, print_stats={"state": "error", "filename": "kiln-edge/x.gcode",
+                                       "message": "no"})
+        self.assertEqual(sv.state(st, CFG, {})["print"],
+                         {"state": "error", "file": "kiln-edge/x.gcode", "test": True,
+                          "message": "no"})
+        self.assertFalse(sv.print_state(dict(st, print_stats={"filename": "a.gcode"}))["test"])
+        self.assertEqual(sv.print_state({}), {"state": "", "file": "", "test": False, "message": ""})
+
+
 class Slots(unittest.TestCase):
     def test_read(self):
         sl = sv.slots(STATUS)

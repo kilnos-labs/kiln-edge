@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.0
+
+All four from goldfinv's feedback. Thank you!
+
+- **Temperature test: a new tower where the differences show.** Every band
+  has a lip that leans out (45, then 55 degrees), the gap for strings, and
+  a 12 mm bridge between two posts. Band 5 stands out on the narrow post, to
+  count by. It prints without supports with every nozzle size; small layers
+  print slower so they can cool. It takes longer and uses more filament
+  than the two plain pillars (about 2.4 m instead of 1.3 m with a 0.4 mm
+  nozzle). The pictures and the reading help on the page are new too.
+- **Pressure advance test: the lines come off in one piece.** A strip about
+  2 mm wide on the right joins the ends of all lines, and the counting marks
+  on the left now hang on the frame. The part of the lines you judge is
+  unchanged.
+- **A slot whose spool has run out.** The page now says where the filament
+  is: none at the IFS, or the spool's end past the IFS and the rest still in
+  the toolhead. Before, such a test was started and stopped at its first
+  line with "IFS_MAP_TOOL: slot 3 has no filament". Now a short test (the
+  pressure advance lines, for example) can print with the rest, after a
+  warning; one that needs more filament than can be left, or a test of an
+  empty slot, isn't started, and the page says why.
+- **The page follows the printer.** It shows whether a test is printing,
+  paused, finished or stopped with an error (and which), and the slots stay
+  up to date. Before, "Printing" could stay on the page after a print had
+  ended. Tests still never start by themselves: the next one starts when
+  you press "Print this test".
+- The confirm box says how much filament the test needs.
+
 ## 0.3.1
 
 - README and page: with **Use firmware retraction**, print several colours

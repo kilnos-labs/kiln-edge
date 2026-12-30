@@ -35,7 +35,9 @@ component.
 4. Pick **Express** (the tests that matter most for that material) or
    **Full** (all six, the first layer first).
 5. For each test: read what to look for, press **Print this test**, check
-   the temperatures in the confirm box, and start it. When it is done and
+   the temperatures in the confirm box, and start it. The page shows when it
+   is printing, paused, finished or stopped; the next test never starts by
+   itself. When it is done and
    cool, tap the best one on the drawing (or type the value, also one
    between two), then go on. You can skip a test, and for flow and
    retraction print a finer pass around your pick.
@@ -50,15 +52,25 @@ Kiln's own slicer profiles (`IFS_MAP_TOOL TOOL=0 SLOT=<slot>`, then
 `PRINT_START`), so the printer heats, homes, levels as set up, loads the
 slot and purges as it always does. At the end it puts the slot's saved
 pressure advance back and runs `PRINT_END`. Nothing starts without the
-confirm on the page, and never while a print is running.
+confirm on the page, and never while a print is running or paused.
+
+**When the slot's spool has run out**, the page says so. If its end is past
+the IFS and the rest is still in the toolhead, a test that needs less than
+can be left (the slot's way from the IFS to the nozzle) can print with that
+rest, after a warning: nobody can measure how much is left, and if it ends
+too soon the printer pauses, or goes on with another slot (auto-refill), and
+the test doesn't count. The file then uses the slot's own tool
+(`IFS_MAP_TOOL TOOL=2 SLOT=3`, `PRINT_START ... TOOL=2` for slot 3), the only
+one the IFS accepts for an empty slot; nothing is loaded or cut. A longer
+test, or one of an empty slot, isn't started.
 
 ## What each test does
 
 | Test | What it prints | What you pick |
 | --- | --- | --- |
 | First layer (Z offset) | Nine 25 mm squares of one layer, each at a different Z offset: from 0.125 mm further from the bed than the saved offset (tile 1, front left, a short line in front of it) to 0.075 mm closer (tile 9), furthest first | The flattest, smoothest square with the lines joined: no gaps, no ridges or rough, see-through spots; between two, the further one |
-| Temperature | Two hollow pillars on a base, 5 °C cooler every 5 mm band, hottest at the bottom | The band with sharp corners, no strings or sagging, and layers that hold |
-| Pressure advance | Lines that go slow, fast, slow, each with a higher value, in a frame; every fifth line has a mark | The line that stays the same width all along |
+| Temperature | A tower, 5 °C cooler every 5 mm band, hottest at the bottom. Each band has a lip leaning out on the left, a 20 mm gap, and a 12 mm bridge between two posts on the right; band 5 stands out on the narrow post | The hottest band with a smooth lip, no strings in the gap, a straight bridge, and layers that hold |
+| Pressure advance | Lines that go slow, fast, slow, each with a higher value, in a frame; every fifth line has a mark, a 2 mm strip on the right joins them all | The line that stays the same width all along (then lift the strip: it all comes off in one piece) |
 | Flow | Nine small squares, about 1 mm tall, each with a little more filament (90-110 %, then a finer pass of 0.5 % steps around your pick) | The smoothest top: no gaps, no ridges |
 | Retraction | Two pillars, a longer retraction every 4 mm band (0.2 mm steps, then a finer pass of 0.05 mm steps around your pick), no Z hop | The lowest band with a clean gap between the pillars |
 | Max volumetric speed | One thick wall, faster every 3 mm band | The band below the first rough or gappy one |
@@ -297,9 +309,9 @@ The page uses these (Moonraker's usual auth applies):
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /server/kiln_edge/state` | Slots, nozzle, saved values, families |
+| `GET /server/kiln_edge/state` | Slots (with where their filament is), nozzle, saved values, families, what is printing |
 | `GET /server/kiln_edge/plan?slot=&mode=express\|full` | The tests to run |
-| `POST /server/kiln_edge/test` | Makes a test print (`{slot, test, values, centre, range, start}`); `start: true` starts it when idle |
+| `POST /server/kiln_edge/test` | Makes a test print (`{slot, test, values, centre, range, start}`); `start: true` starts it when idle and the slot has filament. In the answer, `block` says why it can't start, `warning` what to know first |
 | `POST /server/kiln_edge/save` | Saves results for the slot's filament (`{slot, values, tests, webslicer}`) |
 | `POST /server/kiln_edge/zoffset` | The first layer pick: the saved Z offset plus `delta` becomes the saved one (`{delta, tile, layer_height}`; idle only, `delta` within ±0.2 mm, the result inside `SET_GCODE_OFFSET`'s range) |
 | `POST /server/kiln_edge/retraction` | "Set the retraction too" on or off (`{on: true\|false}`) |

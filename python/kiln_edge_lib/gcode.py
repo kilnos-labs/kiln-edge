@@ -5,7 +5,8 @@
 # PRINT_START BED= EXTRUDER= TOOL=0 (heats, homes, levels as the printer is
 # set up, loads the slot, purges at the purge box); with Happy Hare driving
 # the IFS, PRINT_START without TOOL= (the slot is loaded before the print
-# starts, service.load_first), the layer count for the
+# starts, service.load_first), with a strand whose spool has run out the
+# slot's own tool (Job strand), the layer count for the
 # screen, and PRINT_END. Before PRINT_END the slot's own pressure advance is
 # put back (_KILN_EDGE_APPLY), since the pressure advance test changes it.
 #
@@ -24,6 +25,7 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
 import math
+import re
 
 from . import VERSION
 from .materials import (FLOW_COARSE, FLOW_FINE_SPAN, FLOW_FINE_STEP,
@@ -77,11 +79,12 @@ class Job:
     (pa, flow (1.0 = 100 %), retract, max_flow, temp); max_temp the hot
     end's; max_velocity the printer's (mm/s); title for the file's note;
     engine what drives the IFS ("ifs" Kiln's, "mmu" Happy Hare's);
-    firmware_retraction: the retraction test uses G10/G11."""
+    firmware_retraction: the retraction test uses G10/G11; strand: the
+    slot is in the nozzle but empty at the IFS, print with what is left."""
 
     def __init__(self, slot, material, nozzle=0.4, temp=0, bed=0, values=None,
                  max_temp=300.0, max_velocity=600.0, title="", engine="ifs",
-                 firmware_retraction=False):
+                 firmware_retraction=False, strand=False):
         if slot not in (1, 2, 3, 4):
             raise GcodeError("slot must be 1-4")
         if not 0.1 <= float(nozzle) <= 1.2:
@@ -99,6 +102,7 @@ class Job:
         self.title = title or self.material
         self.engine = engine
         self.firmware_retraction = bool(firmware_retraction)
+        self.strand = bool(strand)
 
     def clamp_temp(self, t):
         return int(min(max(float(t), 170.0), self.max_temp - 10))
@@ -138,8 +142,12 @@ class Writer:
             # and the user's tool map is left as it is
             self.add("PRINT_START BED=%d EXTRUDER=%d" % (j.bed, j.temp))
         else:
-            self.add("IFS_MAP_TOOL TOOL=0 SLOT=%d" % j.slot)
-            self.add("PRINT_START BED=%d EXTRUDER=%d TOOL=0" % (j.bed, j.temp))
+            # IFS_MAP_TOOL refuses a slot that is empty at the IFS, except
+            # for the tool whose own slot it is (T2 for slot 3); that slot
+            # is in the nozzle, so PRINT_START loads nothing
+            tool = j.slot - 1 if j.strand else 0
+            self.add("IFS_MAP_TOOL TOOL=%d SLOT=%d" % (tool, j.slot))
+            self.add("PRINT_START BED=%d EXTRUDER=%d TOOL=%d" % (j.bed, j.temp, tool))
         self.add("SET_PRINT_STATS_INFO TOTAL_LAYER=%d" % layers)
         self.add("G90")
         self.add("M83")
@@ -270,6 +278,19 @@ def solid_fill(w, x0, y0, x1, y1, width, height, speed, flow, horizontal):
 
 # ---------- pressure advance: lines, slow - fast - slow ----------
 
+PA_EDGE = 2.0   # mm: the strip that joins the lines' right ends
+
+
+def pa_edge(x1, width, height):
+    """The centres (X) of the strip's lines, side by side, about PA_EDGE
+    wide together. The first is half a line past the test lines' ends: they
+    fuse with it, and nothing of it lies on them. The last is the frame's
+    right side."""
+    s = line_spacing(width, height)
+    n = max(2, int(round((PA_EDGE - width) / s)) + 1)
+    return [round(x1 + width / 2.0 + i * s, 3) for i in range(n)]
+
+
 def pa_values(job, start=None, end=None, step=None):
     s, e, st = job.prof["pa"]
     s = s if start is None else start
@@ -298,9 +319,21 @@ def pressure_advance(job, start=None, end=None, step=None):
     w = Writer(job, "pressure_advance", 1)
     w.new_layer(height)
     w.add("SET_PRESSURE_ADVANCE ADVANCE=%.4f" % ks[0])
-    # a frame first: primes the nozzle and holds the lines' ends
+    # a frame first: primes the nozzle. Its right side is a strip that joins
+    # the ends of all lines, so the test comes off the bed in one piece
     fy0, fy1 = y_first - gap, y_first + gap * len(ks)
-    rect_loop(w, x0 - 12, fy0, x1 + 4, fy1, width, height, slow_v)
+    edge = pa_edge(x1, width, height)
+    fx0, fx1 = x0 - 12, edge[-1]
+    rect_loop(w, fx0, fy0, fx1, fy1, width, height, slow_v)
+    inset = line_spacing(width, height)
+    ends = (fy0 + inset, fy1 - inset)
+    for i, x in enumerate(reversed(edge[:-1])):
+        a, b = ends if i % 2 == 0 else ends[::-1]
+        if i == 0:
+            w.travel(x, a)
+        else:
+            w.extrude(x, a, width, height, slow_v)
+        w.extrude(x, b, width, height, slow_v)
     w.add("M106 S%d" % job.prof["fan"])
     items = []
     for i, k in enumerate(ks):
@@ -311,14 +344,15 @@ def pressure_advance(job, start=None, end=None, step=None):
         w.extrude(x1 - slow_len, y, width, height, fast_v)
         w.extrude(x1, y, width, height, slow_v)
         if (i + 1) % 5 == 0:
-            # a tick left of every fifth line, to count by
-            w.travel(x0 - 8, y)
+            # a tick left of every fifth line, to count by; it starts at
+            # the frame, so it comes off with it
+            w.travel(fx0 + width / 2.0, y)
             w.extrude(x0 - 3, y, width, height, slow_v)
         items.append({"n": i + 1, "value": k, "y": y})
     layout = {"test": "pressure_advance", "kind": "lines", "items": items,
               "x": [x0, x1], "slow": [x0 + slow_len, x1 - slow_len],
-              "speeds": [slow_v, fast_v], "frame": [x0 - 12, fy0, x1 + 4, fy1],
-              "ticks_every": 5}
+              "speeds": [slow_v, fast_v], "frame": [fx0, fy0, fx1, fy1],
+              "edge": [edge[0], edge[-1]], "ticks_every": 5}
     return w.finish(), layout
 
 
@@ -402,6 +436,57 @@ def _base(w, job, width, height, speed):
     return height
 
 
+# The temperature tower, seen from the front (mm, X from the bed's centre):
+#
+#    ____                 ______________
+#    \\  |                |    |====|    |   two solid layers: the lip's top,
+#     \\ |                |    |    |    |   and the bridge from B to C
+#      | |                |    |    |    |
+#     A  -15      20      5  B  15 12 27 C 32
+#
+# A leans out to the left (45, then 55 degrees from upright) and starts
+# again at its own width with every band; between A and B are the strings;
+# B and C stand a short bridge apart. All of it prints without supports.
+T_DEPTH = 10.0
+T_A = (-25.0, -15.0)
+T_B = (5.0, 15.0)
+T_C = (27.0, 32.0)
+T_LEAN = ((1.5, 45.0), (3.5, 55.0))  # (up to this height in the band, degrees)
+T_MARK = 2.0             # how far every fifth band's mark on C stands out
+T_LAYER_TIME = 6.0       # seconds: slower rather than hotter on small layers
+T_OVERHANG_SPEED = 20.0
+T_BRIDGE_SPEED = 25.0
+T_BRIDGE_FAN = 204       # at least this while the bridge is laid
+
+
+def lean(z):
+    """How far A's left side stands out, z mm above the band's first layer."""
+    out, below = 0.0, 0.0
+    for top, angle in T_LEAN:
+        out += max(0.0, min(z, top) - below) * math.tan(math.radians(angle))
+        below = top
+    return out
+
+
+def _walls(w, box, width, height, speed, right=False, slow=()):
+    """Two walls round box (x0, y0, x1, y1), the inner one first, so an
+    overhanging outer one has something to hold on to. Each starts at the
+    front left corner, or the front right one; slow: the sides ("left",
+    "right") printed at T_OVERHANG_SPEED at most."""
+    for ring in (1, 0):
+        d = ring * line_spacing(width, height)
+        x0, y0, x1, y1 = box[0] + d, box[1] + d, box[2] - d, box[3] - d
+        path = [(x1, y0, ""), (x1, y1, "right"), (x0, y1, ""), (x0, y0, "left")]
+        if right:
+            w.travel(x1, y0)
+            path = path[1:] + path[:1]
+        else:
+            w.travel(x0, y0)
+        for x, y, side in path:
+            w.extrude(x, y, width, height,
+                      min(speed, T_OVERHANG_SPEED) if side and side in slow else speed)
+
+
 def temperature(job, centre=None):
     temps = temp_range(job.material, job.max_temp, centre or job.values.get("temp")
                        or None)
@@ -411,18 +496,56 @@ def temperature(job, centre=None):
     per_band = int(round(band / height))
     job.temp = temps[0]
     speed = capped_speed(job, width, height, 40.0)
+    fan = job.prof["fan"]
+    mid = BED / 2
+    y0, y1 = mid - T_DEPTH / 2, mid + T_DEPTH / 2
+    ax0, ax1, bx0, bx1, cx0, cx1 = (mid + x for x in T_A + T_B + T_C)
+    # walls no faster than T_LAYER_TIME a layer
+    around = 2 * sum(2 * (b - a + T_DEPTH) for a, b in (T_A, T_B, T_C))
+    speed = max(min(speed, around / T_LAYER_TIME), 5.0)
     w = Writer(job, "temperature", 1 + per_band * len(temps))
-    z = _base(w, job, width, height, speed)
+    w.new_layer(height)
+    looped_fill(w, ax0 - lean(band) - 4, y0 - 4, cx1 + 4, y1 + 4, width, height,
+                min(speed, 25.0), min(speed, 30.0), 1.0, horizontal=True)
+    z = height
     w.hop = False
-    w.add("M106 S%d" % job.prof["fan"])
+    w.add("M106 S%d" % fan)
     items = []
     for b, t in enumerate(temps):
         w.add("M104 S%d" % t)
-        _pillars(w, job, z, per_band, height, width, speed)
+        mark = (b + 1) % 5 == 0
+        for i in range(per_band):
+            w.new_layer(z + height * (i + 1))
+            out = lean(i * height)
+            left = ax0 - out
+            right = cx1 + (min(T_MARK, i * height) if mark else 0.0)
+            if i < per_band - 2:
+                _walls(w, (left, y0, ax1, y1), width, height, speed, right=True,
+                       slow=("left",))
+                # (from B's right corner, so the way to C isn't along its wall)
+                _walls(w, (bx0, y0, bx1, y1), width, height, speed, right=True)
+                _walls(w, (cx0, y0, right, y1), width, height, speed,
+                       slow=("right",) if mark else ())
+                continue
+            # two solid layers end the band: A's next one starts on them
+            # further in; from B to C the first is the bridge
+            v = min(speed, T_BRIDGE_SPEED)
+            first = i == per_band - 2
+            w.hop = True   # these travels end or start inside a solid layer
+            if first and fan < T_BRIDGE_FAN:
+                w.add("M106 S%d" % T_BRIDGE_FAN)
+            looped_fill(w, left, y0, ax1, y1, width, height, v, v, 1.0,
+                        horizontal=False)
+            looped_fill(w, bx0, y0, right, y1, width, height, v, v, 1.0,
+                        horizontal=True)
+            if first and fan < T_BRIDGE_FAN:
+                w.add("M106 S%d" % fan)
+            w.hop = False
         items.append({"n": b + 1, "value": t, "z": [round(z, 2), round(z + per_band * height, 2)]})
         z += per_band * height
     layout = {"test": "temperature", "kind": "bands", "items": items,
-              "band_mm": band, "base_mm": height, "order": "hottest at the bottom"}
+              "band_mm": band, "base_mm": height, "order": "hottest at the bottom",
+              "marks_every": 5}
     return w.finish(), layout
 
 
@@ -596,6 +719,16 @@ GENERATORS = {
     "retraction": retraction,
     "max_flow": max_flow,
 }
+
+
+START_MM = 40.0   # the print start's prime line and pull-backs, rounded up
+
+
+def filament_used(text):
+    """The filament a test needs (mm): what its lines push out, and the
+    print start."""
+    return START_MM + sum(float(e) for e in re.findall(
+        r"^G1 X\S+ Y\S+ E([\d.]+)", text, re.M))
 
 
 def make(test, job, **kw):
