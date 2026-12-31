@@ -125,9 +125,10 @@
     <p class="small muted">Pressure advance is set by the printer itself
       <span class="ifs-only">whenever this filament is loaded (any slot,
       any print)</span><span class="one-only">at every print while this
-      filament is picked above</span>. The other
-      values belong in the slicer: the OrcaSlicer profile has them, and
-      Kiln Fire can take them over.</p>
+      filament is picked above</span>, so the
+      OrcaSlicer profile leaves it off on purpose. The other values belong
+      in the slicer: the OrcaSlicer profile has them, and Kiln Fire can
+      take them over.</p>
     <p class="small note hidden" id="retract-note"></p>
   </section>
 
@@ -178,6 +179,8 @@
   <!-- saved filaments -->
   <section class="card" id="saved-card">
     <h2>Saved filaments</h2>
+    <p class="small muted">The OrcaSlicer profile leaves pressure advance
+      off on purpose: the printer sets it.</p>
     <div id="saved"></div>
   </section>
 </main>

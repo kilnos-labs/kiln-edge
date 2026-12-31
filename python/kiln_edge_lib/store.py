@@ -32,7 +32,7 @@ import re
 import time
 
 from . import VERSION
-from .materials import PRINTER_TESTS, exact_type, family
+from .materials import PRINTER_TESTS, exact_type, family, profile
 
 NAMESPACE = "kiln_edge"
 # The printer's own results (not a filament's), namespace kiln_edge_printer:
@@ -122,6 +122,11 @@ def merge(record, slot, nozzle, values, tests, now=None):
             "filament_id": slot.get("filament_id") or "",
             "spool_id": slot.get("spool_id") or "",
             "colour": slot.get("color") or slot.get("colour") or ""}
+    # the filament's own temperatures at the time: what the tests ran at
+    # when no temperature test was done (record_profile)
+    for k in ("temp", "bed_temp"):
+        if slot.get(k):
+            meta[k] = int(slot[k])
     record["meta"] = meta
     noz = dict(record.get("nozzles") or {})
     entry = dict(noz.get(nozzle_key(nozzle)) or {})
@@ -298,7 +303,8 @@ def record_profile(records, key, nozzle=None):
     if nozzle not in sizes:
         raise ValueError("nothing saved under %s for this nozzle" % key)
     meta = rec.get("meta") or {}
-    return orca_profile(dict(meta, color=meta.get("colour")), sizes[nozzle])
+    return orca_profile(dict(meta, color=meta.get("colour")), sizes[nozzle],
+                        meta.get("bed_temp"))
 
 
 def orca_profile(slot, values, bed=None):
@@ -306,7 +312,10 @@ def orca_profile(slot, values, bed=None):
     Configs, a .json): the tuned values over Orca's generic filament for
     the material. Orca needs "version" (it skips the file without one) and
     "filament_settings_id" (how it tells a filament profile); "inherits"
-    must name a profile it has, or be empty."""
+    must name a profile it has, or be empty. The nozzle temperature is
+    always in it: without a temperature test, the one the other tests ran
+    at (gcode.Job: the filament's own, else Kiln Edge's for the material);
+    left out, Orca's default for the material took its place."""
     name = orca_name(slot)
     material = slot.get("material") or "PLA"
     base, exact = orca_base(material)
@@ -317,10 +326,9 @@ def orca_profile(slot, values, bed=None):
     if not exact:
         # a type Orca's generic one doesn't name: keep the slot's
         p["filament_type"] = [material.upper()]
-    if values.get("temp"):
-        t = str(int(values["temp"]))
-        p["nozzle_temperature"] = [t]
-        p["nozzle_temperature_initial_layer"] = [t]
+    t = str(int(values.get("temp") or slot.get("temp") or profile(material)["temp"][0]))
+    p["nozzle_temperature"] = [t]
+    p["nozzle_temperature_initial_layer"] = [t]
     if values.get("flow"):
         p["filament_flow_ratio"] = ["%.3f" % float(values["flow"])]
     if values.get("max_flow"):

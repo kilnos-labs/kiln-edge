@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.2
+
+- **The OrcaSlicer profile always has the right nozzle temperature.** With
+  the temperature test skipped it had none, and OrcaSlicer used its own
+  default. Now it gets the temperature the other tests printed at. Filaments
+  saved from this version on remember their own; for older ones, Kiln
+  Edge's temperature for the material is used. Thank you, goldfinv!
+- The results page says that the profile leaves pressure advance off on
+  purpose: the printer sets it.
+
 ## 0.5.1
 
 - **OrcaSlicer profile for a saved filament.** Every filament under "Saved

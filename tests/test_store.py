@@ -6,7 +6,7 @@ import json
 import unittest
 
 import kedge  # noqa: F401
-from kiln_edge_lib import store as s
+from kiln_edge_lib import gcode, store as s
 
 SPOOL = {"material": "PETG", "vendor": "Acme", "name": "Basic  Black",
          "filament_id": "12", "spool_id": "40", "color": "112233", "temp": 240}
@@ -166,6 +166,30 @@ class Orca(unittest.TestCase):
             if k not in ("type", "name", "from", "instantiation", "inherits", "version"):
                 self.assertIsInstance(v, list, k)
 
+    def test_temperature_without_the_test(self):
+        # no temperature test: what the other tests ran at, never Orca's
+        # default for the material (goldfinv, Discord #22)
+        slot = {"material": "PLA", "vendor": "Acme", "temp": 205, "bed_temp": 55}
+        p = s.orca_profile(slot, {"flow": 0.98})
+        self.assertEqual(p["nozzle_temperature"], ["205"])
+        self.assertEqual(p["nozzle_temperature_initial_layer"], ["205"])
+        # a tested one wins
+        self.assertEqual(s.orca_profile(slot, {"temp": 215})["nozzle_temperature"], ["215"])
+        # none known: Kiln Edge's own for the material, as gcode.Job
+        for mat in ("PLA", "PETG", "PVA", "PA-CF", "odd stuff"):
+            job = gcode.Job(1, mat, 0.4)
+            self.assertEqual(s.orca_profile({"material": mat}, {})["nozzle_temperature"],
+                             [str(job.temp)], mat)
+        # a saved filament remembers it, with the bed's
+        rec = s.merge(None, slot, 0.4, {"flow": 0.98}, ["flow"])
+        p = s.record_profile({"k": rec}, "k")
+        self.assertEqual(p["nozzle_temperature"], ["205"])
+        self.assertEqual(p["hot_plate_temp"], ["55"])
+        # one saved before 0.5.2 has none: the material's
+        old = dict(rec, meta={k: v for k, v in rec["meta"].items() if "temp" not in k})
+        self.assertEqual(s.record_profile({"k": old}, "k")["nozzle_temperature"],
+                         [str(gcode.Job(1, "PLA", 0.4).temp)])
+
     def test_orca_imports_it(self):
         # what OrcaSlicer's PresetBundle::import_json_presets needs: a
         # version Semver reads (else the file is skipped: "0 configs
@@ -211,7 +235,8 @@ class Orca(unittest.TestCase):
 
     def test_untuned(self):
         p = s.orca_profile({"material": "PLA"}, {})
-        self.assertNotIn("nozzle_temperature", p)
+        self.assertNotIn("filament_flow_ratio", p)
+        self.assertNotIn("filament_retraction_length", p)
         self.assertEqual(p["name"], "PLA (Kiln Edge)")
         self.assertEqual(p["inherits"], "Generic PLA @System")
 
