@@ -162,11 +162,11 @@ class Req:
     def get_int(self, k, default=None):
         return int(self.args.get(k, default))
 
-    def get_str(self, k, default=None):
+    def get_str(self, k, default=KeyError):
         v = self.args.get(k, default)
-        if v is None:
+        if v is KeyError:
             raise ServerError("no %s" % k)
-        return str(v)
+        return v if v is None else str(v)
 
 
 def run(coro):
@@ -316,6 +316,14 @@ class Component(unittest.TestCase):
         p = self.call("orca", {"slot": 2})["profile"]
         self.assertEqual(p["nozzle_temperature"], ["245"])
         self.assertIn("id:12", self.call("records")["records"])
+        # from the saved list: the same filament, whatever is loaded
+        saved = self.call("orca", {"key": "id:12", "nozzle": "0.4"})["profile"]
+        self.assertEqual((saved["name"], saved["nozzle_temperature"], saved["filament_flow_ratio"]),
+                         (p["name"], ["245"], ["0.980"]))
+        self.assertEqual(self.call("orca", {"key": "id:12"})["profile"], saved)
+        for bad in ({"key": "id:99"}, {"key": "id:12", "nozzle": "0.8"}):
+            with self.assertRaises(ServerError):
+                self.call("orca", bad)
         self.call("forget", {"key": "id:12"})
         self.assertEqual(self.call("records")["records"], {})
         with self.assertRaises(ServerError):

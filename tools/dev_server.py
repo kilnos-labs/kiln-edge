@@ -109,6 +109,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.ok({"tests": service.plan(sl["material"], q["mode"], status())})
             if name == "records":
                 return self.ok({"records": recs})
+            if name == "orca" and "key" in q:
+                return self.ok({"profile": store.record_profile(recs, q["key"], q.get("nozzle"))})
             if name == "orca":
                 sl = service.slots(status())[int(q["slot"])]
                 _, v = store.lookup(recs, sl, 0.4)

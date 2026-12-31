@@ -288,6 +288,19 @@ def orca_name(slot):
     return "%s (Kiln Edge)" % title
 
 
+def record_profile(records, key, nozzle=None):
+    """orca_profile() of a saved record. nozzle: its size as saved ("0.4");
+    without one the record must have only one. ValueError: not there."""
+    rec = records.get(key) or {}
+    sizes = rec.get("nozzles") or {}
+    if nozzle is None and len(sizes) == 1:
+        nozzle = next(iter(sizes))
+    if nozzle not in sizes:
+        raise ValueError("nothing saved under %s for this nozzle" % key)
+    meta = rec.get("meta") or {}
+    return orca_profile(dict(meta, color=meta.get("colour")), sizes[nozzle])
+
+
 def orca_profile(slot, values, bed=None):
     """A user filament profile OrcaSlicer imports (File > Import > Import
     Configs, a .json): the tuned values over Orca's generic filament for

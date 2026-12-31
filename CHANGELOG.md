@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.1
+
+- **OrcaSlicer profile for a saved filament.** Every filament under "Saved
+  filaments" has the button now. Before, it was only on the results page at
+  the end of the tests. Thank you, goldfinv!
+
 ## 0.5.0
 
 - **Printers with one hotend and no filament changer.** Pick the loaded

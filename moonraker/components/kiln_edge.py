@@ -26,6 +26,8 @@
 #                                          results for the slot's filament
 #   GET  /server/kiln_edge/orca?slot=     the slot's OrcaSlicer filament
 #                                          profile (JSON to import)
+#   GET  /server/kiln_edge/orca?key=&nozzle=
+#                                          the same for a saved record
 #   POST /server/kiln_edge/zoffset        {delta, tile?, layer_height?}:
 #                                          the first layer test's pick:
 #                                          the saved Z offset plus delta
@@ -481,6 +483,13 @@ class KilnEdge:
         return {"filament": await self._picked()}
 
     async def _orca(self, web_request: WebRequest) -> Dict[str, Any]:
+        key = web_request.get_str("key", None)
+        if key is not None:
+            try:
+                return {"profile": store.record_profile(await self._records(), key,
+                                                        web_request.get_str("nozzle", None))}
+            except ValueError as e:
+                raise self.server.error(str(e), 404)
         st = await self._status()
         slot = service.slots(st).get(web_request.get_int("slot", 0))
         if not slot or not slot.get("material"):

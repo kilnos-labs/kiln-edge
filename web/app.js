@@ -568,14 +568,16 @@
       return load();
     }).catch(function (e) { say(e.message, 'error'); });
   }
-  function orca() {
-    api('orca?slot=' + S.slot).then(function (r) {
+  function orca() { exportOrca('slot=' + S.slot, true); }
+  // a slot's profile, or a saved filament's
+  function exportOrca(which, hint) {
+    api('orca?' + which).then(function (r) {
       var blob = new Blob([JSON.stringify(r.profile, null, 2)], {type: 'application/json'});
       var a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = r.profile.name.replace(/[^A-Za-z0-9 ()+-]+/g, '') + '.json';
       document.body.appendChild(a); a.click(); a.remove();
-      say('Import it in OrcaSlicer: File, Import, Import Configs. Save the results first if you haven\'t.' +
+      say('Import it in OrcaSlicer: File, Import, Import Configs.' + (hint ? ' Save the results first if you haven\'t.' : '') +
         (S.state.retraction.on ? ' For the printer\'s retraction, also switch on "Use firmware retraction" in the ' +
           'printer profile (Basic information > Advanced): a filament profile can\'t.' : ''), 'ok');
     }).catch(function (e) { say(e.message, 'error'); });
@@ -598,6 +600,9 @@
       return '<div class="saved"><div><b>' + esc(name) + '</b> <span class="muted small">' + esc(m.material) +
         ' · ' + esc(k) + '</span><div class="small">' + esc(noz) + '</div></div>' +
         '<div class="row">' + (one() ? '<button class="btn ghost small" data-use="' + esc(k) + '">Use</button>' : '') +
+        Object.keys(r.nozzles || {}).map(function (n, i, all) {
+          return '<button class="btn ghost small" data-orca="' + esc(k) + '" data-nozzle="' + esc(n) + '">OrcaSlicer profile' +
+            (all.length > 1 ? ' (' + esc(n) + ' mm)' : '') + '</button>'; }).join('') +
         '<button class="btn ghost small" data-forget="' + esc(k) + '">Forget</button></div></div>';
     }).join('');
     Array.prototype.forEach.call($('saved').querySelectorAll('[data-use]'), function (b) {
@@ -605,6 +610,11 @@
         var m = recs[b.dataset.use].meta || {};
         useFilament({material: m.material, vendor: m.vendor, name: m.name, color: m.colour,
                      filament_id: m.filament_id, spool_id: m.spool_id});
+      };
+    });
+    Array.prototype.forEach.call($('saved').querySelectorAll('[data-orca]'), function (b) {
+      b.onclick = function () {
+        exportOrca('key=' + encodeURIComponent(b.dataset.orca) + '&nozzle=' + encodeURIComponent(b.dataset.nozzle));
       };
     });
     Array.prototype.forEach.call($('saved').querySelectorAll('[data-forget]'), function (b) {

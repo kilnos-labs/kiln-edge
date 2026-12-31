@@ -369,6 +369,7 @@ The page uses these (Moonraker's usual auth applies):
 | `POST /server/kiln_edge/retraction` | "Set the retraction too" on or off (`{on: true\|false}`) |
 | `POST /server/kiln_edge/filament` | Without a changer: the loaded filament (`{material, vendor, name, temp, bed_temp}`, or `{spoolman: true}` to follow Spoolman's active spool). It is slot 1 for the others here |
 | `GET /server/kiln_edge/orca?slot=` | The slot's OrcaSlicer profile |
+| `GET /server/kiln_edge/orca?key=&nozzle=` | A saved filament's OrcaSlicer profile |
 | `GET /server/kiln_edge/records` | Every saved record |
 | `POST /server/kiln_edge/forget` | Deletes one record (`{key}`) |
 

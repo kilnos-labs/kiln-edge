@@ -114,6 +114,7 @@ figcaption { font-size: .78rem; color: var(--muted); text-align: center; }
 .pk.near text { fill: var(--ok); }
 .saved { display: flex; justify-content: space-between; align-items: center; gap: .6rem;
   padding: .4rem 0; border-bottom: 1px solid var(--line); }
+.saved .row { flex-wrap: wrap; justify-content: flex-end; }
 
 @media (max-width: 600px) {
   .slots { grid-template-columns: repeat(2, 1fr); }
