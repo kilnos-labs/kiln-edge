@@ -19,13 +19,41 @@
 <main>
   <div id="msg" class="msg"></div>
 
-  <!-- 1: the slot -->
+  <!-- a printer it can't tune -->
+  <section class="card hidden" id="refused"><p class="note" id="refused-text"></p></section>
+
+  <!-- 1: the slot, or the filament picked by hand -->
   <section class="card" id="step-slot">
     <h2>1. Which filament?</h2>
-    <p class="muted small">Kiln Edge tunes the filament in one IFS slot. Its
+    <p class="muted small ifs-only">Kiln Edge tunes the filament in one IFS slot. Its
       material, brand and name come from the slot (set them on the screen,
       in the slicer or with Spoolman); the results are kept for that
       filament and its nozzle size.</p>
+    <div class="one-only">
+      <p class="muted small">Tell Kiln Edge which filament is loaded. The
+        results are kept for that filament and the nozzle size, and the
+        printer uses them at every print until you pick another one here:
+        do that whenever you change the filament.</p>
+      <div class="row wrap">
+        <label class="small">Material <input id="f-material" list="f-types" placeholder="PLA" maxlength="60"></label>
+        <label class="small">Brand <input id="f-vendor" maxlength="60" placeholder="optional"></label>
+        <label class="small">Name <input id="f-name" maxlength="60" placeholder="optional"></label>
+        <label class="small">Nozzle °C <input type="number" id="f-temp" placeholder="usual"></label>
+        <label class="small">Bed °C <input type="number" id="f-bed" placeholder="usual"></label>
+      </div>
+      <datalist id="f-types">
+        <option value="PLA"><option value="PLA+"><option value="Silk PLA"><option value="Matte PLA">
+        <option value="PLA-CF"><option value="PETG"><option value="PETG-CF"><option value="ABS">
+        <option value="ASA"><option value="PC"><option value="TPU"><option value="PA">
+        <option value="PA-CF"><option value="PVA">
+      </datalist>
+      <div class="row wrap">
+        <button class="btn" id="f-use">Use this filament</button>
+        <button class="btn ghost hidden" id="f-spool"></button>
+      </div>
+      <p class="small muted hidden" id="f-follow">Follows Spoolman's active
+        spool: a new one there is picked here too.</p>
+    </div>
     <div class="slots" id="slots"></div>
   </section>
 
@@ -95,7 +123,9 @@
       <a class="btn ghost hidden" id="fire-link" target="_blank" rel="noopener">Slice a test model in Kiln Fire</a>
     </div>
     <p class="small muted">Pressure advance is set by the printer itself
-      whenever this filament is loaded (any slot, any print). The other
+      <span class="ifs-only">whenever this filament is loaded (any slot,
+      any print)</span><span class="one-only">at every print while this
+      filament is picked above</span>. The other
       values belong in the slicer: the OrcaSlicer profile has them, and
       Kiln Fire can take them over.</p>
     <p class="small note hidden" id="retract-note"></p>
@@ -121,7 +151,7 @@
       information &gt; Advanced &gt; Use firmware retraction</b> (the
       Advanced settings must be shown). If it asks about "Retract before
       wipe", answer Yes. Slice the file again.</p>
-    <p class="small"><b>Several colours: print them with a prime tower</b>, or
+    <p class="small ifs-only"><b>Several colours: print them with a prime tower</b>, or
       leave Use firmware retraction off. Otherwise about 2 mm of filament is
       missing at the start of each colour, with this switch on or off.</p>
     <p class="small muted">A retraction you set yourself during a print (the

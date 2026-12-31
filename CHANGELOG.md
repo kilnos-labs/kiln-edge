@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.5.0
+
+- **Printers with one hotend and no filament changer.** Pick the loaded
+  filament on the page (material, and if you like brand, name and
+  temperatures), or let Kiln Edge follow Spoolman's active spool. The tests
+  start with the printer's own `PRINT_START`, with the names that macro
+  takes for the temperatures. The results are saved per filament as
+  before, and the pressure advance is set when you pick a filament and at
+  every print start. Checked on Klipper with the Kiln OS configs of the
+  Neptune 4 Max, the Adventurer 5M, the FLSUN T1 Pro and the V400, not yet on
+  the printers themselves.
+- The first layer test needs a Z offset that Kiln OS saves, so the Neptune
+  4 Max and the Adventurer 5M don't have it.
+- Printers with several tools (Creator 5, Snapmaker U1) are not supported
+  yet. The page says so, and nothing is started.
+- Fixed: Klipper answers for objects a printer doesn't have, with empty
+  values. Kiln Edge took that for Kiln's IFS, so with Happy Hare on it could
+  show empty slots and miss the loaded one.
+- With Kiln's IFS nothing changes: the test files are the same.
+
 ## 0.4.1
 
 From goldfinv's feedback again. Thank you!

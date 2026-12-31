@@ -35,6 +35,12 @@
 #   POST /server/kiln_edge/retraction     {on: bool}: the switch "Set the
 #                                          retraction too" (G10/G11's
 #                                          length per filament; default off)
+#   POST /server/kiln_edge/filament       a printer without a changer: the
+#                                          filament that is loaded
+#                                          {material, vendor?, name?, temp?,
+#                                          bed_temp?, ...}, or
+#                                          {spoolman: true}: Spoolman's active
+#                                          spool, also when it changes
 #   GET  /server/kiln_edge/records        every saved record
 #   POST /server/kiln_edge/forget         {key}: delete one record
 # Remote method kiln_edge_link (the KILN_EDGE macro): the page's link.
@@ -45,7 +51,9 @@
 # retraction (_KILN_EDGE_APPLY). The loaded slot
 # is Kiln's IFS's (printer.ifs channel) or, with Happy Hare driving the
 # IFS, its gate (printer.mmu). No IFS command is wrapped, so the plugin
-# works whichever plugin drives the IFS.
+# works whichever plugin drives the IFS. On a printer with one hotend and no
+# changer it is the filament picked on the page (or Spoolman's active spool):
+# its values are set when it is picked and when a print starts.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
@@ -76,7 +84,8 @@ WEB = {"ui": ("index.html", "text/html; charset=utf-8"),
        "art.js": ("art.js", "application/javascript; charset=utf-8"),
        "style.css": ("style.css", "text/css; charset=utf-8")}
 CFG_KEYS = ("extruder", "printer", "heater_bed", "firmware_retraction", "ifs",
-            "bed_mesh", "stepper_x")
+            "bed_mesh", "stepper_x", "extruder1", "kiln_tools", "toolchanger",
+            "gcode_macro print_start")
 HELIX_NS, HELIX_KEY = "helix-screen", "pressure_advance"
 WEBSLICER_NS, WEBSLICER_KEY = "webslicer", "tune"
 IDLE = ("standby", "complete", "cancelled", "error")
@@ -92,6 +101,7 @@ class KilnEdge:
         self.gcodes_dir = fm.get_directory("gcodes")
         self.cfg: Dict[str, Any] = {}
         self.last_status: Dict[str, Any] = {}
+        self.spool: Dict[str, Any] = {}   # Spoolman's active one, as last read
         self.lock = asyncio.Lock()
         for name in WEB:
             self.server.register_endpoint(
@@ -103,12 +113,14 @@ class KilnEdge:
                                   ("save", ["POST"], self._save),
                                   ("zoffset", ["POST"], self._zoffset),
                                   ("retraction", ["POST"], self._retraction),
+                                  ("filament", ["POST"], self._filament),
                                   ("orca", ["GET"], self._orca),
                                   ("records", ["GET"], self._records),
                                   ("forget", ["POST"], self._forget)):
             self.server.register_endpoint("/server/kiln_edge/" + name, methods, cb)
         self.server.register_remote_method("kiln_edge_link", self._remote_link)
         self.server.register_event_handler("server:klippy_ready", self._on_ready)
+        self.server.register_event_handler("spoolman:active_spool_set", self._on_spool)
 
     async def component_init(self) -> None:
         if self.menu:
@@ -155,9 +167,38 @@ class KilnEdge:
     async def _status(self) -> Dict[str, Any]:
         kapis = self.server.lookup_component("klippy_apis")
         try:
-            return await kapis.query_objects(dict(service.STATUS_OBJECTS))
+            st = service.present(await kapis.query_objects(dict(service.STATUS_OBJECTS)))
         except Exception:
             return {}
+        if service.engine(st):
+            return st
+        return service.add_single(st, self.cfg, await self._picked())
+
+    async def _picked(self) -> Dict[str, Any]:
+        rec = await self._db().get_item(store.PRINTER_NAMESPACE, store.FILAMENT_KEY, None)
+        return rec if isinstance(rec, dict) else {}
+
+    def _spool_id(self):
+        """Spoolman's active spool, None without one (or without Spoolman)."""
+        return getattr(self.server.lookup_component("spoolman", None), "spool_id", None)
+
+    async def _active_spool(self, fresh: bool = False) -> Dict[str, Any]:
+        """The active spool as a filament; {} without one, when Spoolman
+        doesn't answer or doesn't name its material. Asked once per spool."""
+        sid = self._spool_id()
+        if sid is None:
+            return {}
+        if fresh or self.spool.get("id") != sid:
+            sm = self.server.lookup_component("spoolman")
+            self.spool = {"id": sid, "filament": {}}
+            try:
+                r = await sm.http_client.get("%s/v1/spool/%d" % (sm.spoolman_url, sid),
+                                             connect_timeout=1., request_timeout=2.)
+                r.raise_for_status()
+                self.spool["filament"] = service.spool_filament(r.json())
+            except Exception as e:
+                logging.info("kiln_edge: Spoolman's spool %s: %s", sid, e)
+        return self.spool["filament"]
 
     async def _gcode(self, script: str) -> None:
         kapis = self.server.lookup_component("klippy_apis")
@@ -176,13 +217,45 @@ class KilnEdge:
             # one that isn't there
             st = await kapis.subscribe_objects(
                 {"ifs": ["channel"], "ifs_materials": None, "ad5x_nozzle": ["size"],
+                 "kiln_nozzle": ["size"],
                  "mmu": service.MMU_FIELDS, "print_stats": ["state", "filename"]},
                 self._on_update)
         except Exception:
             logging.exception("kiln_edge: subscribe")
             st = {}
-        self.last_status = {k: v for k, v in (st or {}).items()}
+        self.last_status = service.present(st)
+        picked = await self._picked()
+        if picked.get("spoolman") and str(self._spool_id() or "") != picked.get("spool_id"):
+            # changed while Klipper or this plugin was off
+            await self._follow_spool(await self._active_spool(fresh=True))
         await self.sync(apply_now=True)
+
+    async def _on_spool(self, event: Any = None) -> None:
+        """Spoolman's active spool changed."""
+        if (await self._picked()).get("spoolman"):
+            await self._follow_spool(await self._active_spool(fresh=True))
+            await self._apply_picked()
+
+    async def _follow_spool(self, fil: Dict[str, Any]) -> None:
+        """The active spool is the loaded filament; none, or one that can't
+        be read: no filament (never the values of the last one)."""
+        await self._db().insert_item(store.PRINTER_NAMESPACE, store.FILAMENT_KEY, dict(
+            fil or {"spool_id": str(self._spool_id() or "")}, spoolman=True))
+
+    async def _apply_picked(self) -> None:
+        """Set the picked filament's values now; the printer's own when none
+        is picked any more."""
+        await self.sync(apply_now=True)
+        st = await self._status()
+        if service.engine(st) == "one" and not service.loaded_slot(st) \
+                and not service.is_test_print(st):
+            await self._gcode("_KILN_EDGE_APPLY CHANNEL=1")
+
+    async def _apply_retraction(self) -> None:
+        """Only the retraction. The macro finds the loaded slot itself; the
+        picked filament of a printer without a changer it can't know."""
+        one = service.engine(await self._status()) == "one"
+        await self._gcode("_KILN_EDGE_APPLY %sPA=0" % ("CHANNEL=1 " if one else ""))
 
     async def _on_update(self, status: Dict[str, Any], eventtime: float) -> None:
         before = service.loaded_slot(self.last_status)
@@ -206,7 +279,7 @@ class KilnEdge:
         elif now == "printing" and was == "paused" and not apply_now:
             await self._resumed()
         if apply_now or "ifs_materials" in status or "ad5x_nozzle" in status \
-                or "mmu" in status:
+                or "kiln_nozzle" in status or "mmu" in status:
             await self.sync(apply_now=apply_now, reset=start or test_over)
 
     async def _resumed(self) -> None:
@@ -216,7 +289,7 @@ class KilnEdge:
         async with self.lock:
             try:
                 if await self._retraction_on() and not service.is_test_print(self.last_status):
-                    await self._gcode("_KILN_EDGE_APPLY PA=0")
+                    await self._apply_retraction()
             except Exception:
                 logging.exception("kiln_edge: retraction at the resume")
 
@@ -266,14 +339,15 @@ class KilnEdge:
     async def _state(self, web_request: WebRequest) -> Dict[str, Any]:
         st = await self._status()
         return service.state(st, self.cfg, await self._records(),
-                             await self._z_record(), await self._retraction_on())
+                             await self._z_record(), await self._retraction_on(),
+                             await self._active_spool() if service.engine(st) == "one" else None)
 
     async def _plan(self, web_request: WebRequest) -> Dict[str, Any]:
         st = await self._status()
         slot = service.slots(st).get(web_request.get_int("slot", 0)) or {}
         material = slot.get("material") or web_request.get_str("material", "")
         try:
-            tests = service.plan(material, web_request.get_str("mode", "express"))
+            tests = service.plan(material, web_request.get_str("mode", "express"), st)
         except service.ServiceError as e:
             raise self.server.error(str(e), 400)
         return {"tests": tests, "material": material}
@@ -382,8 +456,29 @@ class KilnEdge:
         if not service.is_test_print(st):
             # also with no slot loaded: switched off, the macro puts the
             # printer's own length back
-            await self._gcode("_KILN_EDGE_APPLY PA=0")
+            await self._apply_retraction()
         return service.retraction_state(await self._status(), self.cfg, on)
+
+    async def _filament(self, web_request: WebRequest) -> Dict[str, Any]:
+        body = web_request.get_args()
+        st = await self._status()
+        if service.engine(st) != "one":
+            raise self.server.error(
+                st.get("refused") or "This printer's filament comes from its slots", 400)
+        if body.get("spoolman"):
+            fil = await self._active_spool(fresh=True)
+            if not fil:
+                raise self.server.error(
+                    "Spoolman has no active spool that names its material", 409)
+            await self._follow_spool(fil)
+        else:
+            try:
+                rec = service.clean_filament(body)
+            except service.ServiceError as e:
+                raise self.server.error(str(e), 400)
+            await self._db().insert_item(store.PRINTER_NAMESPACE, store.FILAMENT_KEY, rec)
+        await self._apply_picked()
+        return {"filament": await self._picked()}
 
     async def _orca(self, web_request: WebRequest) -> Dict[str, Any]:
         st = await self._status()

@@ -39,7 +39,13 @@ STATUS_OBJECTS = {
     "gcode_macro SET_GCODE_OFFSET": ["min_z", "max_z"],
     "gcode_macro _CHECK_Z_APPLY": ["drift"],
     "ad5x_setup": ["state", "step"],
+    # the same three on a printer that isn't the AD5X (ALIASES)
+    "kiln_nozzle": ["size"],
+    "kiln_plugins": ["enabled", "api_version", "host"],
+    "kiln_setup": ["state", "step"],
 }
+ALIASES = {"ad5x_nozzle": "kiln_nozzle", "ad5x_plugins": "kiln_plugins",
+           "ad5x_setup": "kiln_setup"}
 
 GCODE_DIR = "kiln-edge"
 MIN_API = (1, 14)
@@ -62,20 +68,126 @@ def parse_api(v):
         return None
 
 
+def present(status):
+    """The status without the objects the printer doesn't have: Klipper
+    answers for those too, with every asked field None. Kiln's own names on
+    other printers are put under the AD5X's."""
+    out = {k: v for k, v in (status or {}).items()
+           if not isinstance(v, dict) or any(x is not None for x in v.values())}
+    for name, other in ALIASES.items():
+        if name not in out and other in out:
+            out[name] = out[other]
+    return out
+
+
+# ---------- a printer with one filament and no changer ----------
+
+# What a PRINT_START may call its temperatures, Kiln's own names first
+START_BED = ("BED", "BED_TEMP", "BED_TEMPERATURE")
+START_NOZZLE = ("EXTRUDER", "EXTRUDER_TEMP", "EXTRUDER_TEMPERATURE", "HOTEND", "NOZZLE")
+TEXT_MAX = 60
+
+
+def start_names(cfg):
+    """The names the printer's own PRINT_START reads the bed's and the
+    nozzle's temperature from (params.BED, p['BED_TEMP'], ...); None when it
+    has no PRINT_START that takes both."""
+    text = str(((cfg or {}).get("gcode_macro print_start") or {}).get("gcode") or "")
+
+    def first(names):
+        return next((n for n in names if re.search(
+            r"(?:\.|\[\s*['\"])%s\b" % n, text)), None)
+    bed, noz = first(START_BED), first(START_NOZZLE)
+    return (bed, noz) if bed and noz else None
+
+
+def add_single(status, cfg, filament):
+    """The status with "single", the filament the user picked, on a printer
+    with one hotend and no changer; with "refused", why, when a test can't
+    be started there. As it is with the IFS or Happy Hare, or when Klipper
+    doesn't answer. filament: the saved record (clean_filament)."""
+    cfg = cfg or {}
+    if engine(status) or not status.get("extruder"):
+        return status
+    if any(cfg.get(k) is not None for k in ("extruder1", "kiln_tools", "toolchanger")):
+        why = ("This printer has several tools. Kiln Edge can't tune those yet: it works "
+               "with one hotend, or with the AD5X's IFS.")
+    elif not start_names(cfg):
+        why = ("Kiln Edge starts its tests with the printer's PRINT_START, and there is none "
+               "here that takes the bed and nozzle temperature (BED= or BED_TEMP=, EXTRUDER= "
+               "or EXTRUDER_TEMP=).")
+    else:
+        return dict(status, single=filament or {})
+    return dict(status, refused=why)
+
+
+def clean_filament(body):
+    """The filament the user picked, as it is saved: {material, vendor,
+    name, color, filament_id, spool_id, temp, bed_temp}. The names end up in
+    G-code comments: one line, no control characters."""
+    def text(k):
+        return re.sub(r"[\s\x00-\x1f;]+", " ", str(body.get(k) or "")).strip()[:TEXT_MAX]
+
+    def degrees(k, lo, hi, what):
+        if body.get(k) in (None, "", 0):
+            return 0
+        v = _finite(body[k])
+        if v is None or not lo <= v <= hi:
+            raise ServiceError("The %s temperature must be %d to %d °C, or empty" % (what, lo, hi))
+        return int(round(v))
+    out = {k: text(k) for k in ("material", "vendor", "name", "filament_id", "spool_id")}
+    if not out["material"]:
+        raise ServiceError("Name the material first, for example PLA or PETG")
+    out["color"] = re.sub(r"[^0-9A-Fa-f]", "", str(body.get("color") or ""))[:6]
+    out["temp"] = degrees("temp", *store.LIMITS["temp"], "nozzle")
+    out["bed_temp"] = degrees("bed_temp", 20, 150, "bed")
+    return out
+
+
+def spool_filament(spool):
+    """clean_filament() of Spoolman's record of a spool; {} when the
+    filament names no material."""
+    fil = spool.get("filament") or {}
+    if not str(fil.get("material") or "").strip():
+        return {}
+    temp = _num(fil.get("settings_extruder_temp"), int)
+    bed = _num(fil.get("settings_bed_temp"), int)
+    lo, hi = store.LIMITS["temp"]
+    return clean_filament({
+        "material": fil["material"], "vendor": (fil.get("vendor") or {}).get("name"),
+        "name": fil.get("name"), "color": fil.get("color_hex"),
+        "filament_id": fil.get("id"), "spool_id": spool.get("id"),
+        "temp": temp if lo <= temp <= hi else 0, "bed_temp": bed if 20 <= bed <= 150 else 0})
+
+
+def tests_for(status):
+    """The tests this printer can do. The first layer test needs Kiln's
+    saved Z offset and the SET_GCODE_OFFSET that saves it and that
+    PRINT_END puts back; a printer without them has no such test."""
+    if engine(status) == "one" and (
+            saved_z(status)[0] is None or
+            (status.get("gcode_macro SET_GCODE_OFFSET") or {}).get("min_z") is None):
+        return [t for t in materials.TESTS if t != "first_layer"]
+    return list(materials.TESTS)
+
+
 def engine(status):
     """Which plugin drives the IFS: "ifs" (Kiln's [ifs] module, also with
-    the afc plugin, which loads through it), "mmu" (Happy Hare, owns_ifs),
-    "" (neither answers)."""
+    the afc plugin, which loads through it), "mmu" (Happy Hare, owns_ifs);
+    "one": no changer, one filament (add_single); "" (none of them)."""
     status = status or {}
     if status.get("ifs") is not None:
         return "ifs"
     if status.get("mmu") is not None:
         return "mmu"
+    if status.get("single") is not None:
+        return "one"
     return ""
 
 
 def loaded_slot(status):
-    """The slot in the nozzle, 1-4; 0 none or not known."""
+    """The slot in the nozzle, 1-4; 0 none or not known. Without a changer
+    the picked filament is slot 1."""
     eng = engine(status)
     if eng == "ifs":
         return _num(status["ifs"].get("channel"), int)
@@ -84,6 +196,8 @@ def loaded_slot(status):
         gate = _num(mmu.get("gate", -1), int) if mmu.get("gate") is not None else -1
         if mmu.get("filament") == "Loaded" and 0 <= gate <= 3:
             return gate + 1
+    if eng == "one" and status["single"].get("material"):
+        return 1
     return 0
 
 
@@ -255,6 +369,12 @@ def slots(status):
     spool_id, inserted, loaded}}."""
     if engine(status) == "mmu":
         return _mmu_slots(status)
+    if engine(status) == "one":
+        f = status["single"]
+        return {1: dict({"n": 1, "inserted": True, "loaded": loaded_slot(status) == 1},
+                        **{k: f.get(k) or "" for k in ("material", "color", "vendor", "name",
+                                                       "filament_id", "spool_id")},
+                        **{k: _num(f.get(k), int) for k in ("temp", "bed_temp")})}
     mats = ((status.get("ifs_materials") or {}).get("slots") or {})
     ifs = status.get("ifs") or {}
     inserted = ifs.get("inserted") or [0, 0, 0, 0]
@@ -442,8 +562,9 @@ def filament_state(status, n):
     return "gone" if loaded_slot(status) == n else "empty"
 
 
-def state(status, cfg, records, z_record=None, retraction_on=False):
-    """Everything the page shows at start."""
+def state(status, cfg, records, z_record=None, retraction_on=False, spool=None):
+    """Everything the page shows at start. spool: Spoolman's active spool
+    as a filament (spool_filament), None without one."""
     noz = nozzle(status, cfg)
     sl = slots(status)
     plugins = (status.get("ad5x_plugins") or {})
@@ -462,6 +583,10 @@ def state(status, cfg, records, z_record=None, retraction_on=False):
     return {
         "version": VERSION,
         "nozzle": noz,
+        "engine": engine(status),
+        "refused": status.get("refused") or "",
+        "spool": spool,
+        "follows_spool": bool((status.get("single") or {}).get("spoolman")),
         "slots": out_slots,
         "printing": is_printing(status),
         "print": print_state(status),
@@ -475,25 +600,28 @@ def state(status, cfg, records, z_record=None, retraction_on=False):
         "families": {k: {"title": v["title"], "express": list(v["express"]),
                          "note": v["note"]} for k, v in materials.FAMILIES.items()},
         "tests": [{"id": t, "title": materials.TEST_TITLES[t],
-                   "printer": t in materials.PRINTER_TESTS} for t in materials.TESTS],
+                   "printer": t in materials.PRINTER_TESTS} for t in tests_for(status)],
         "zoffset": zoffset_state(status, z_record),
         "retraction": retraction_state(status, cfg, retraction_on),
         "limits": {k: list(v) for k, v in store.LIMITS.items()},
     }
 
 
-def plan(material, mode):
+def plan(material, mode, status=None):
     try:
-        return materials.plan(material, mode)
+        return [t for t in materials.plan(material, mode) if t in tests_for(status)]
     except ValueError as e:
         raise ServiceError(str(e))
 
 
 def make_test(status, cfg, body, retraction_on=False):
-    """(filename, gcode, layout) for one test of one slot.
+    """(filename, gcode, layout) for one test of one slot (without a
+    changer: slot 1, the picked filament).
     body: {slot, test, values?, centre?, material?}. retraction_on: the
     printer sets the saved retraction, so the retraction test prints with
     G10/G11, as the files it is for do."""
+    if status.get("refused"):
+        raise ServiceError(status["refused"])
     try:
         n = int(body.get("slot"))
     except (TypeError, ValueError):
@@ -501,13 +629,19 @@ def make_test(status, cfg, body, retraction_on=False):
     sl = slots(status).get(n)
     if not sl:
         raise ServiceError("slot must be 1-4")
+    one = engine(status) == "one"
     material = sl["material"] or str(body.get("material") or "")
+    if not material and one:
+        raise ServiceError("Pick the filament on the page first")
     if not material:
         raise ServiceError("slot %d names no material: load filament with a "
                            "material set, or pick one on the page" % n)
     test = body.get("test")
     if test not in materials.TESTS:
         raise ServiceError("unknown test %r" % test)
+    if test not in tests_for(status):
+        raise ServiceError("This printer's Z offset isn't kept by Kiln OS, so the first layer "
+                           "test can't save it here")
     values = store.clean_values(body.get("values") or {})
     ext = (cfg or {}).get("extruder") or {}
     pr = (cfg or {}).get("printer") or {}
@@ -519,7 +653,8 @@ def make_test(status, cfg, body, retraction_on=False):
                     title=title, engine=engine(status) or "ifs",
                     firmware_retraction=retraction_state(status, cfg, retraction_on)["on"],
                     strand=on_strand(status, n), centre=bed_centre(cfg),
-                    bed_max=_num(((cfg or {}).get("heater_bed") or {}).get("max_temp"), float))
+                    bed_max=_num(((cfg or {}).get("heater_bed") or {}).get("max_temp"), float),
+                    start=(start_names(cfg) if one else None) or ("BED", "EXTRUDER"))
     kw = {}
     if body.get("centre") is not None and test in ("flow", "temperature", "retraction"):
         kw["centre"] = _finite(body["centre"])
@@ -533,7 +668,7 @@ def make_test(status, cfg, body, retraction_on=False):
     except gcode.GcodeError as e:
         raise ServiceError(str(e))
     safe = re.sub(r"[^A-Za-z0-9_-]+", "-", "%s-%s" % (material, test)).strip("-")
-    fname = "%s/slot%d-%s.gcode" % (GCODE_DIR, n, safe.lower())
+    fname = "%s/%s%s.gcode" % (GCODE_DIR, "" if one else "slot%d-" % n, safe.lower())
     layout.update(temp=job.temp, bed=job.bed, nozzle=job.nozzle, material=material,
                   family=job.prof["family"], filament_mm=round(gcode.filament_used(text)))
     return fname, text, layout

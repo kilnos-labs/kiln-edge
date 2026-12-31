@@ -65,9 +65,18 @@
     return S.state.tests.some(function (t) { return t.id === id && t.printer; });
   }
 
+  // no changer: one filament, picked here
+  function one() { return S.state.engine === 'one'; }
+
   // ---------- header ----------
   function renderChips() {
     var st = S.state, c = [];
+    document.body.classList.toggle('one', one());
+    $('refused-text').textContent = st.refused;
+    show('refused', !!st.refused);
+    show('step-slot', !st.refused);
+    show('retract-card', !st.refused);
+    show('z-card', !st.refused && st.tests.some(function (t) { return t.printer; }));
     c.push('<span class="chip">Nozzle ' + st.nozzle + ' mm</span>');
     if (st.pressure_advance != null) {
       c.push('<span class="chip">PA now ' + Number(st.pressure_advance).toFixed(3) + '</span>');
@@ -109,7 +118,15 @@
     if (document.hidden || !S.state) return;
     api('state').then(function (st) {
       S.state = st;
-      renderChips(); renderSlots(); renderPrint();
+      renderChips(); renderSlots(); renderPrint(); renderPicked();
+      if (one() && S.slot && S.key !== slotInfo().save_key) {
+        // picked elsewhere, or Spoolman's active spool changed: these
+        // results aren't that filament's
+        S.slot = S.key = null;
+        ['step-mode', 'step-test', 'step-save'].forEach(function (id) { show(id, false); });
+        fillForm();
+        say('Another filament was picked: start its tuning again above.');
+      }
     }).catch(function () { /* the next one */ });
   }
 
@@ -137,8 +154,8 @@
       return '<button class="slot' + (S.slot === s.n ? ' sel' : '') + '" data-slot="' + s.n + '"' +
         (s.material ? '' : ' disabled') + '>' +
         '<span class="swatch" style="background:' + esc(col) + '"></span>' +
-        '<span class="sl-n">Slot ' + s.n + (s.loaded ? ' · loaded' : '') + '</span>' +
-        '<b>' + esc(s.material || (there ? 'unknown' : 'empty')) + '</b>' +
+        '<span class="sl-n">' + (one() ? 'Loaded now' : 'Slot ' + s.n + (s.loaded ? ' · loaded' : '')) + '</span>' +
+        '<b>' + esc(s.material || (one() ? 'not picked yet' : there ? 'unknown' : 'empty')) + '</b>' +
         (FILAMENT[s.filament] && (s.material || s.loaded) ?
           '<span class="small warn">' + FILAMENT[s.filament] + '</span>' : '') +
         (name ? '<span class="small">' + esc(name) + '</span>' : '') +
@@ -152,6 +169,32 @@
       b.onclick = function () { pickSlot(Number(b.dataset.slot)); };
     });
   }
+
+  // ---------- the filament of a printer without a changer ----------
+  var FORM = {'f-material': 'material', 'f-vendor': 'vendor', 'f-name': 'name',
+              'f-temp': 'temp', 'f-bed': 'bed_temp'};
+  function fillForm() {
+    if (!one()) return;
+    Object.keys(FORM).forEach(function (id) { $(id).value = S.state.slots[0][FORM[id]] || ''; });
+  }
+  function renderPicked() {
+    var sp = S.state.spool;
+    show('f-follow', S.state.follows_spool);
+    show('f-spool', !!(sp && sp.material) && !S.state.follows_spool);
+    if (sp) $('f-spool').textContent = 'Use Spoolman\'s active spool: ' +
+      [sp.vendor, sp.name, '(' + sp.material + ')'].filter(Boolean).join(' ');
+  }
+  function useFilament(body) {
+    api('filament', body).then(function () { say(''); return load(); }).then(function () {
+      pickSlot(1);
+    }).catch(function (e) { say(e.message, 'error'); });
+  }
+  function useForm() {
+    var b = {};
+    Object.keys(FORM).forEach(function (id) { b[FORM[id]] = $(id).value.trim(); });
+    useFilament(b);
+  }
+
   // what the printer sets when this slot is loaded
   function printerSets(v) {
     var st = S.state, r = st.retraction, own = ' (the printer\'s own)';
@@ -199,6 +242,7 @@
   function pickSlot(n) {
     S.slot = n; S.mode = null; S.savedKey = null;
     var s = slotInfo();
+    S.key = s.save_key;
     S.values = {};
     Object.keys(s.saved || {}).forEach(function (k) {
       if (['pa', 'flow', 'temp', 'retract', 'max_flow'].indexOf(k) >= 0) S.values[k] = s.saved[k];
@@ -229,14 +273,15 @@
     }
     $('z-now').innerHTML = txt;
     var opts = S.state.slots.filter(function (s) { return s.material; }).map(function (s) {
-      return '<option value="' + s.n + '"' + (s.loaded ? ' selected' : '') + '>Slot ' + s.n + ': ' +
-        esc(s.material) + (s.loaded ? ' (loaded)' : '') + '</option>';
+      return '<option value="' + s.n + '"' + (s.loaded ? ' selected' : '') + '>' +
+        (one() ? esc(s.material) : 'Slot ' + s.n + ': ' + esc(s.material) + (s.loaded ? ' (loaded)' : '')) + '</option>';
     });
     $('z-slot').innerHTML = opts.join('');
     $('z-btn').disabled = !opts.length || z.saved == null;
   }
   function startZ() {
     S.slot = Number($('z-slot').value); S.mode = 'single';
+    S.key = slotInfo().save_key;
     S.tests = ['first_layer']; S.i = 0; S.done = [];
     renderSlots();
     show('step-mode', false); show('step-save', false);
@@ -289,10 +334,11 @@
     api('test', testBody(false)).then(function (r) {
       S.layout = r.layout;
       var l = r.layout;
-      $('confirm-text').innerHTML = 'Print <code>' + esc(r.filename) + '</code> from slot ' + S.slot +
+      $('confirm-text').innerHTML = 'Print <code>' + esc(r.filename) + '</code>' +
+        (one() ? ' with ' + esc(l.material) : ' from slot ' + S.slot) +
         ': nozzle ' + l.temp + ' °C, bed ' + l.bed + ' °C. The printer heats, homes and purges as for ' +
         'any print. It needs about ' + (l.filament_mm / 1000).toFixed(2) + ' m of filament. ' +
-        'Check the bed is clear.';
+        (one() ? 'Check that this filament is loaded and the bed is clear.' : 'Check the bed is clear.');
       // no start that would stop at once; the drawing below still works
       $('confirm-warn').textContent = r.block || r.warning;
       show('confirm-warn', !!(r.block || r.warning));
@@ -304,7 +350,7 @@
   }
   function doPrint() {
     show('confirm', false);
-    say('Starting the test. If the slot has to be loaded first, this takes a few minutes.');
+    say('Starting the test.' + (one() ? '' : ' If the slot has to be loaded first, this takes a few minutes.'));
     api('test', testBody(true)).then(function (r) {
       S.layout = r.layout;
       S.started = {file: r.filename, at: Date.now(), over: false};
@@ -551,8 +597,16 @@
       var name = [m.vendor, m.name].filter(Boolean).join(' ') || ('any ' + m.material);
       return '<div class="saved"><div><b>' + esc(name) + '</b> <span class="muted small">' + esc(m.material) +
         ' · ' + esc(k) + '</span><div class="small">' + esc(noz) + '</div></div>' +
-        '<button class="btn ghost small" data-forget="' + esc(k) + '">Forget</button></div>';
+        '<div class="row">' + (one() ? '<button class="btn ghost small" data-use="' + esc(k) + '">Use</button>' : '') +
+        '<button class="btn ghost small" data-forget="' + esc(k) + '">Forget</button></div></div>';
     }).join('');
+    Array.prototype.forEach.call($('saved').querySelectorAll('[data-use]'), function (b) {
+      b.onclick = function () {
+        var m = recs[b.dataset.use].meta || {};
+        useFilament({material: m.material, vendor: m.vendor, name: m.name, color: m.colour,
+                     filament_id: m.filament_id, spool_id: m.spool_id});
+      };
+    });
     Array.prototype.forEach.call($('saved').querySelectorAll('[data-forget]'), function (b) {
       b.onclick = function () {
         if (b.dataset.armed) {
@@ -568,6 +622,7 @@
     return Promise.all([api('state'), api('records')]).then(function (res) {
       S.state = res[0];
       renderChips(); renderSlots(); renderPrint(); renderZ(); renderRetraction(); renderSaved(res[1].records);
+      renderPicked(); fillForm();
     }).catch(function (e) { say(e.message, 'error'); });
   }
 
@@ -585,6 +640,8 @@
     var v = parseFloat($('pick-manual').value);
     if (isNaN(v)) unchoose(); else choose(v);
   };
+  $('f-use').onclick = useForm;
+  $('f-spool').onclick = function () { useFilament({spoolman: true}); };
   $('save-btn').onclick = save;
   $('retract-on').onchange = switchRetraction;
   $('z-btn').onclick = startZ;

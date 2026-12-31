@@ -5,7 +5,9 @@
 # PRINT_START BED= EXTRUDER= TOOL=0 (heats, homes, levels as the printer is
 # set up, loads the slot, purges at the purge box); with Happy Hare driving
 # the IFS, PRINT_START without TOOL= (the slot is loaded before the print
-# starts, service.load_first), with a strand whose spool has run out the
+# starts, service.load_first); on a printer with one filament and no
+# changer, PRINT_START with the names its own macro takes for the two
+# temperatures (service.start_names); with a strand whose spool has run out the
 # slot's own tool (Job strand), the layer count for the
 # screen, and PRINT_END. Before PRINT_END the slot's own pressure advance is
 # put back (_KILN_EDGE_APPLY), since the pressure advance test changes it.
@@ -81,14 +83,16 @@ class Job:
     temp/bed °C (0: the family's); nozzle mm; values the results so far
     (pa, flow (1.0 = 100 %), retract, max_flow, temp); max_temp the hot
     end's; max_velocity the printer's (mm/s); title for the file's note;
-    engine what drives the IFS ("ifs" Kiln's, "mmu" Happy Hare's);
+    engine what drives the IFS ("ifs" Kiln's, "mmu" Happy Hare's), or
+    "one": no changer, one filament; start: what that printer's PRINT_START
+    calls the bed's and the nozzle's temperature;
     firmware_retraction: the retraction test uses G10/G11; strand: the
     slot is in the nozzle but empty at the IFS, print with what is left."""
 
     def __init__(self, slot, material, nozzle=0.4, temp=0, bed=0, values=None,
                  max_temp=300.0, max_velocity=600.0, title="", engine="ifs",
                  firmware_retraction=False, strand=False,
-                 centre=(BED / 2, BED / 2), bed_max=0.0):
+                 centre=(BED / 2, BED / 2), bed_max=0.0, start=("BED", "EXTRUDER")):
         if slot not in (1, 2, 3, 4):
             raise GcodeError("slot must be 1-4")
         if not 0.1 <= float(nozzle) <= 1.2:
@@ -108,6 +112,7 @@ class Job:
             self.bed = int(min(self.bed, float(bed_max) - BED_ROOM))
         self.title = title or self.material
         self.engine = engine
+        self.start = start
         self.firmware_retraction = bool(firmware_retraction)
         self.strand = bool(strand)
 
@@ -140,14 +145,17 @@ class Writer:
         self.hop = True   # off for the stringing towers: a hop hides strings
         self.g10 = False  # retract with G10/G11 (the retraction test)
         j = job
-        self.add("; Kiln Edge %s: %s test, %s, slot %d, nozzle %s mm"
-                 % (VERSION, test, j.title, j.slot, j.nozzle))
+        self.add("; Kiln Edge %s: %s test, %s, %snozzle %s mm"
+                 % (VERSION, test, j.title,
+                    "" if j.engine == "one" else "slot %d, " % j.slot, j.nozzle))
         self.add("; kiln_edge: test=%s slot=%d material=%s" % (test, j.slot, j.material))
         if j.engine == "mmu":
             # Happy Hare: the page loaded the slot's gate before the start
             # (MMU_CHANGE_TOOL GATE=); no TOOL=, so the start loads nothing
             # and the user's tool map is left as it is
             self.add("PRINT_START BED=%d EXTRUDER=%d" % (j.bed, j.temp))
+        elif j.engine == "one":
+            self.add("PRINT_START %s=%d %s=%d" % (j.start[0], j.bed, j.start[1], j.temp))
         else:
             # IFS_MAP_TOOL refuses a slot that is empty at the IFS, except
             # for the tool whose own slot it is (T2 for slot 3); that slot

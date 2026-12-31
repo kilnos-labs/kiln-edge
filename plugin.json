@@ -1,7 +1,7 @@
 {
   "name": "edge",
   "description": "Kiln Edge: tune a new filament step by step (first layer Z offset, pressure advance, flow, temperature, retraction, max volumetric speed), quick or full, with pictures of what to look for; the results are kept per filament and the pressure advance, and if you want the retraction, is set whenever that filament is loaded (page in Mainsail's menu; KILN_EDGE for the link)",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "author": "djvalic",
   "url": "https://github.com/djvalic/kiln-edge",
   "requires_os": "1.14",

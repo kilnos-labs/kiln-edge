@@ -4,8 +4,10 @@ with a stand-in printer (four slots, a 0.4 mm nozzle) and an in-memory
 database, using the plugin's own library as the Moonraker component does.
 Test prints are written to .dev/gcodes; nothing is printed.
 
-usage: python3 tools/dev_server.py [PORT]   then open
+usage: python3 tools/dev_server.py [PORT] [one|tools]   then open
        http://localhost:PORT/server/kiln_edge/ui
+one: a printer with one filament and no changer; tools: one with several
+tools (refused)
 """
 import json
 import os
@@ -43,6 +45,16 @@ STATUS = {
 CFG = {"ifs": {"load_length": 1000},
        "extruder": {"pressure_advance": 0.04, "max_temp": 350}, "printer": {"max_velocity": 600},
        "firmware_retraction": {"retract_length": 0.7, "retract_speed": 35}}
+ONE = sys.argv[2] if len(sys.argv) > 2 else ""
+if ONE:
+    for k in ("ifs", "ifs_materials", "filament_switch_sensor toolhead"):
+        del STATUS[k]
+    del CFG["ifs"]
+    CFG["gcode_macro print_start"] = {"gcode": "{params.BED} {params.EXTRUDER}"}
+    if ONE == "tools":
+        CFG["extruder1"] = {}
+SPOOL = {"id": 7, "filament": {"id": 3, "name": "Deep Red", "vendor": {"name": "Acme"},
+                               "material": "PLA", "color_hex": "aa0000"}}
 DB = {store.NAMESPACE: {}, store.PRINTER_NAMESPACE: {}}
 WEB = {"ui": ("index.html", "text/html"), "app.js": ("app.js", "application/javascript"),
        "art.js": ("art.js", "application/javascript"), "style.css": ("style.css", "text/css")}
@@ -50,6 +62,10 @@ WEB = {"ui": ("index.html", "text/html"), "app.js": ("app.js", "application/java
 
 def retraction_on():
     return bool((DB[store.PRINTER_NAMESPACE].get(store.RETRACTION_KEY) or {}).get("on"))
+
+
+def status():
+    return service.add_single(STATUS, CFG, DB[store.PRINTER_NAMESPACE].get(store.FILAMENT_KEY))
 
 
 OUT = os.path.join(PLUGIN, ".dev", "gcodes")
@@ -84,16 +100,17 @@ class Handler(BaseHTTPRequestHandler):
         recs = DB[store.NAMESPACE]
         try:
             if name == "state":
-                return self.ok(service.state(STATUS, CFG, recs,
+                return self.ok(service.state(status(), CFG, recs,
                                              DB[store.PRINTER_NAMESPACE].get(store.Z_KEY),
-                                             retraction_on()))
+                                             retraction_on(),
+                                             service.spool_filament(SPOOL) if ONE else None))
             if name == "plan":
-                sl = service.slots(STATUS)[int(q["slot"])]
-                return self.ok({"tests": service.plan(sl["material"], q["mode"])})
+                sl = service.slots(status())[int(q["slot"])]
+                return self.ok({"tests": service.plan(sl["material"], q["mode"], status())})
             if name == "records":
                 return self.ok({"records": recs})
             if name == "orca":
-                sl = service.slots(STATUS)[int(q["slot"])]
+                sl = service.slots(status())[int(q["slot"])]
                 _, v = store.lookup(recs, sl, 0.4)
                 return self.ok({"profile": store.orca_profile(sl, v, sl["bed_temp"])})
         except (ValueError, KeyError) as e:
@@ -106,8 +123,8 @@ class Handler(BaseHTTPRequestHandler):
         recs = DB[store.NAMESPACE]
         try:
             if name == "test":
-                fn, text, layout = service.make_test(STATUS, CFG, body, retraction_on())
-                block, warning = service.filament_check(STATUS, CFG, int(body["slot"]),
+                fn, text, layout = service.make_test(status(), CFG, body, retraction_on())
+                block, warning = service.filament_check(status(), CFG, int(body["slot"]),
                                                         layout["filament_mm"])
                 start = bool(body.get("start"))
                 if start and block:
@@ -124,15 +141,20 @@ class Handler(BaseHTTPRequestHandler):
                 STATUS["print_stats"].update(body)
                 return self.ok({})
             if name == "save":
-                sl = service.slots(STATUS)[int(body["slot"])]
+                sl = service.slots(status())[int(body["slot"])]
                 key = store.save_key(sl)
                 recs[key] = store.merge(recs.get(key), sl, 0.4, body.get("values") or {},
                                         body.get("tests") or [])
                 return self.ok({"key": key, "saved": recs[key]["nozzles"]["0.4"],
                                 "also": ["HelixScreen"] + (["Kiln Fire"] if body.get("webslicer") else [])})
+            if name == "filament":
+                DB[store.PRINTER_NAMESPACE][store.FILAMENT_KEY] = dict(
+                    service.spool_filament(SPOOL), spoolman=True) if body.get("spoolman") \
+                    else service.clean_filament(body)
+                return self.ok({})
             if name == "retraction":
                 DB[store.PRINTER_NAMESPACE][store.RETRACTION_KEY] = {"on": bool(body["on"])}
-                v = store.slot_values(recs, service.slots(STATUS), 0.4, "retract")[2]
+                v = store.slot_values(recs, service.slots(status()), 0.4, "retract")[2]
                 STATUS["firmware_retraction"]["retract_length"] = \
                     v if body["on"] and v is not None else 0.7
                 return self.ok(service.retraction_state(STATUS, CFG, body["on"]))

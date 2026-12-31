@@ -34,7 +34,7 @@ main { max-width: 880px; margin: 0 auto; padding: 0 16px 140px; }
   margin: .8rem 0; }
 .row { display: flex; gap: .5rem; align-items: center; margin: .5rem 0; }
 .row.wrap { flex-wrap: wrap; }
-input[type=number], select { background: var(--bg); color: var(--text); border: 1px solid var(--line);
+input[type=number], input[list], input[maxlength], select { background: var(--bg); color: var(--text); border: 1px solid var(--line);
   border-radius: 6px; padding: .4rem .5rem; font: inherit; min-height: 40px; width: 7rem; }
 select { width: auto; max-width: 100%; }
 .btn { background: var(--accent); color: #1f232b; border: 0; border-radius: 8px;
@@ -43,7 +43,7 @@ select { width: auto; max-width: 100%; }
 .btn.small { padding: .3rem .6rem; min-height: 34px; font-size: .86rem; }
 .btn.ghost { background: var(--surface2); color: var(--text); font-weight: 500; }
 .btn[disabled] { opacity: .45; cursor: not-allowed; }
-.hidden { display: none !important; }
+.hidden, body.one .ifs-only, body:not(.one) .one-only { display: none !important; }
 .msg { max-width: 880px; margin: .5rem auto .3rem; font-size: .88rem; min-height: 1em; }
 .msg.error { color: #f0a0a8; }
 .msg.ok { color: var(--ok); }

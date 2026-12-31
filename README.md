@@ -1,7 +1,8 @@
 # Kiln Edge
 
-A Kiln OS plugin for the Flashforge AD5X that helps you tune a new
-filament. A page walks you through short test prints one at a time. Each
+A Kiln OS plugin that helps you tune a new filament, on the Flashforge AD5X
+with its IFS and on printers with one hotend and no filament changer
+("Printers" below). A page walks you through short test prints one at a time. Each
 test has pictures of what it prints and what to look for. You tap the best
 result on a drawing of the print, and Kiln Edge keeps the values for that
 filament.
@@ -23,6 +24,42 @@ Needs Kiln OS with plugin API 1.14 or newer. It runs on both Klipper hosts
 Kiln OS has (klippy and kiln-host): it uses only macros and a Moonraker
 component.
 
+## Printers
+
+| Printer | Kiln Edge |
+| --- | --- |
+| Flashforge AD5X | Yes: Kiln's IFS or Happy Hare, slots 1-4 |
+| Elegoo Neptune 4 Max, Flashforge Adventurer 5M / 5M Pro | Yes, all but the first layer test: Kiln OS doesn't keep their Z offset the way it needs |
+| FLSUN T1 Pro, V400 | Yes, all six tests |
+| Flashforge Creator 5, Snapmaker U1 | No: several tools. The page says so and nothing is started |
+
+On the printers without a filament changer it is new: the test files were
+checked with each printer's Kiln OS config in Klipper, but nobody has printed
+them on one yet. Stay near the printer for the first test.
+
+Only the AD5X has been printed on. For the others, Klipper itself has run
+every test file with that printer's own Kiln OS config
+(`tests/test_onespool_klippy.py`), without a printer. Another printer with
+one hotend works when its `PRINT_START` takes the two temperatures (`BED`,
+`BED_TEMP` or `BED_TEMPERATURE`, and `EXTRUDER`, `EXTRUDER_TEMP`,
+`EXTRUDER_TEMPERATURE`, `HOTEND` or `NOZZLE`): Kiln Edge reads the names
+from the macro.
+
+**Without a filament changer** you tell the page what is loaded: the
+material, and if you like the brand, the name and the two temperatures
+(empty: the usual ones for that material). Or press **Use Spoolman's active
+spool** when Moonraker has Spoolman: Kiln Edge then follows it, also when you
+pick another spool there. A filament tuned before has a **Use** button in the
+list of saved ones. The pressure advance (and, switched on, the retraction)
+is set when you pick the filament and at every print start, until you pick
+another one: do that whenever you change the filament. With no filament
+picked, Kiln Edge sets nothing.
+
+What several tools would need: a filament per tool, the pressure advance
+set at every tool change, and a start for one chosen tool. The Creator 5's
+`PRINT_START` takes `TOOL=`, so that can come; the Snapmaker U1's doesn't heat
+or home at all, its slicer profile does.
+
 ## Using it
 
 1. Switch it on: `ENABLE_PLUGIN NAME=edge`, or in the plugin list.
@@ -31,7 +68,8 @@ component.
    the printer's address.
 3. Pick the IFS slot with the new filament. Its material, brand and name
    come from the slot (set them on the screen, in the slicer, or with
-   Spoolman).
+   Spoolman). Without a filament changer, say what is loaded ("Printers"
+   above).
 4. Pick **Express** (the tests that matter most for that material) or
    **Full** (all six, the first layer first).
 5. For each test: read what to look for, press **Print this test**, check
@@ -50,7 +88,8 @@ after a nozzle or bed plate change.
 The test files go to `gcodes/kiln-edge/`. Each one starts like a print from
 Kiln's own slicer profiles (`IFS_MAP_TOOL TOOL=0 SLOT=<slot>`, then
 `PRINT_START`), so the printer heats, homes, levels as set up, loads the
-slot and purges as it always does. At the end it puts the slot's saved
+slot and purges as it always does. Without a filament changer it is
+`PRINT_START` with the two temperatures only, no IFS or Happy Hare command. At the end it puts the slot's saved
 pressure advance back and runs `PRINT_END`. Nothing starts without the
 confirm on the page, and never while a print is running or paused.
 
@@ -262,6 +301,9 @@ that this README matches it.
   tile, nozzle, time) and the 10 before it. The card on the page shows the
   saved offset and the last change.
 
+- **The picked filament** (no changer): namespace `kiln_edge_printer`, key
+  `filament`.
+
 The **Saved filaments** list on the page shows every record, and can
 forget one.
 
@@ -302,7 +344,7 @@ No IFS command, G10 or G11 is wrapped or replaced (up to 0.2.1 `IFS_SWAP` and
 `IFS_LOAD` were, and Klipper stopped at start with the Happy Hare plugin
 on).
 
-## Who drives the IFS
+## Who drives the IFS (AD5X)
 
 Kiln Edge works with whichever plugin drives the IFS:
 
@@ -329,6 +371,7 @@ The page uses these (Moonraker's usual auth applies):
 | `POST /server/kiln_edge/save` | Saves results for the slot's filament (`{slot, values, tests, webslicer}`) |
 | `POST /server/kiln_edge/zoffset` | The first layer pick: the saved Z offset plus `delta` becomes the saved one (`{delta, tile, layer_height}`; idle only, `delta` within ±0.2 mm, the result inside `SET_GCODE_OFFSET`'s range) |
 | `POST /server/kiln_edge/retraction` | "Set the retraction too" on or off (`{on: true\|false}`) |
+| `POST /server/kiln_edge/filament` | Without a changer: the loaded filament (`{material, vendor, name, temp, bed_temp}`, or `{spoolman: true}` to follow Spoolman's active spool). It is slot 1 for the others here |
 | `GET /server/kiln_edge/orca?slot=` | The slot's OrcaSlicer profile |
 | `GET /server/kiln_edge/records` | Every saved record |
 | `POST /server/kiln_edge/forget` | Deletes one record (`{key}`) |
@@ -358,7 +401,10 @@ with Happy Hare's IFS macros: it needs `KLIPPY=<klipper>/klippy`,
 them it is skipped. `tests/test_retraction_klippy.py` prints files with
 firmware retraction on Klipper and checks the filament's position at every
 extrusion (the same variables without `HAPPY_HARE`; with `KILN_HOST=` and
-`KILN_CONFIG_DUMP=` on kiln-host too). `tests/test_screen.py` runs the
+`KILN_CONFIG_DUMP=` on kiln-host too). `tests/test_onespool_klippy.py` prints every test on Klipper with the
+configs of the printers without a changer (the same variables without
+`HAPPY_HARE`; the configs are those of the kiln-os that `KLIPPY_DICT` or
+`KILN_TOOLS` is in). `tests/test_screen.py` runs the
 screen's line with `LUA=<a Lua 5.4 interpreter>`.
 
 ## Licence

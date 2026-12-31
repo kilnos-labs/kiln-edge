@@ -41,9 +41,14 @@ NAMESPACE = "kiln_edge"
 #                  newest first]}: the Z offsets the first layer test saved
 #   "retraction"   {"on": bool}: the page's switch "Set the retraction too"
 #                  (no record: off)
+#   "filament"     a printer without a changer: the filament the user picked
+#                  {material, vendor, name, color, filament_id, spool_id,
+#                  temp, bed_temp}, "spoolman": true when it follows
+#                  Spoolman's active spool
 PRINTER_NAMESPACE = "kiln_edge_printer"
 Z_KEY = "first_layer"
 RETRACTION_KEY = "retraction"
+FILAMENT_KEY = "filament"
 VALUE_KEYS = ("pa", "flow", "temp", "retract", "max_flow")
 LIMITS = {"pa": (0.0, 1.0), "flow": (0.5, 1.5), "temp": (150, 350),
           "retract": (0.0, 10.0), "max_flow": (0.5, 60.0)}
