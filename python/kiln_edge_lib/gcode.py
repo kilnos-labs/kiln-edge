@@ -32,7 +32,10 @@ from .materials import (FLOW_COARSE, FLOW_FINE_SPAN, FLOW_FINE_STEP,
                         RETRACT_FINE_SPAN, RETRACT_FINE_STEP, profile, steps,
                         temp_range)
 
+# The tests are laid out on a 220 mm square; Job centre puts its middle on
+# the middle of the printer's own bed (service.bed_centre).
 BED = 220.0
+BED_ROOM = 5       # °C kept under the bed's max_temp
 MARGIN = 15.0
 FILAMENT_AREA = math.pi * 0.875 * 0.875   # 1.75 mm filament
 TRAVEL = 150.0                             # mm/s
@@ -84,7 +87,8 @@ class Job:
 
     def __init__(self, slot, material, nozzle=0.4, temp=0, bed=0, values=None,
                  max_temp=300.0, max_velocity=600.0, title="", engine="ifs",
-                 firmware_retraction=False, strand=False):
+                 firmware_retraction=False, strand=False,
+                 centre=(BED / 2, BED / 2), bed_max=0.0):
         if slot not in (1, 2, 3, 4):
             raise GcodeError("slot must be 1-4")
         if not 0.1 <= float(nozzle) <= 1.2:
@@ -95,10 +99,13 @@ class Job:
         self.nozzle = float(nozzle)
         self.values = dict(values or {})
         self.max_temp = float(max_temp)
+        self.dx, self.dy = centre[0] - BED / 2, centre[1] - BED / 2
         self.max_velocity = float(max_velocity)
         t = self.values.get("temp") or temp or self.prof["temp"][0]
         self.temp = self.clamp_temp(t)
         self.bed = int(bed or self.prof["bed"])
+        if bed_max:     # never at the bed's own limit: Klipper would stop
+            self.bed = int(min(self.bed, float(bed_max) - BED_ROOM))
         self.title = title or self.material
         self.engine = engine
         self.firmware_retraction = bool(firmware_retraction)
@@ -194,7 +201,7 @@ class Writer:
             self.do_retract()
             if self.hop:
                 self.add("G1 Z%.3f F600" % (self.z + Z_HOP))
-        self.add("G1 X%.3f Y%.3f F%d" % (x, y, TRAVEL * 60))
+        self.add("G1 X%.3f Y%.3f F%d" % (x + self.job.dx, y + self.job.dy, TRAVEL * 60))
         if retract and far and self.hop:
             self.add("G1 Z%.3f F600" % self.z)
         self.x, self.y = x, y
@@ -204,7 +211,8 @@ class Writer:
         self.unretract()
         length = math.hypot(x - self.x, y - self.y)
         e = extrusion(length, width, height, flow)
-        self.add("G1 X%.3f Y%.3f E%.5f F%d" % (x, y, e, int(speed * 60)))
+        self.add("G1 X%.3f Y%.3f E%.5f F%d" % (x + self.job.dx, y + self.job.dy, e,
+                                               int(speed * 60)))
         self.x, self.y = x, y
 
     def finish(self):
@@ -488,8 +496,8 @@ def _walls(w, box, width, height, speed, right=False, slow=()):
 
 
 def temperature(job, centre=None):
-    temps = temp_range(job.material, job.max_temp, centre or job.values.get("temp")
-                       or None)
+    temps = temp_range(job.material, job.max_temp, centre,
+                       own=job.values.get("temp") or None)
     width = line_width(job.nozzle)
     height = layer_height(job.nozzle)
     band = 5.0
@@ -636,11 +644,12 @@ def max_flow(job, start=None, end=None, step=None):
     return w.finish(), layout
 
 
-# ---------- first layer: nine one-layer tiles, each at its own Z offset ----------
+# ---------- first layer: one-layer tiles, each at its own Z offset ----------
 
 # Offsets tried, added to the Z offset the print starts with (mm), the
 # furthest from the bed first: + is further, - is closer.
-Z_DELTAS = (0.125, 0.1, 0.075, 0.05, 0.025, 0.0, -0.025, -0.05, -0.075)
+Z_STEP = 0.0125
+Z_DELTAS = tuple(round(i * Z_STEP, 4) for i in range(10, -7, -1))
 Z_CLOSEST = 0.4   # never closer than this share of the first layer's height
 
 
@@ -648,19 +657,21 @@ def z_deltas(height):
     """The tried offsets for a first layer of height mm: Z_DELTAS, the
     closer ones clamped at -Z_CLOSEST x height (a thin first layer would
     have the nozzle scrape the bed), repeats dropped. (deltas, clamp or
-    None)."""
+    None). A value less than half a step from the clamp gives way to it."""
     floor = -round(Z_CLOSEST * height, 3)
     out, clamped = [], None
     for d in Z_DELTAS:
         if d < floor:
             d, clamped = floor, floor
+            if out and out[-1] != d and out[-1] - d < Z_STEP / 2:
+                out.pop()
         if d not in out:
             out.append(d)
     return out, clamped
 
 
 def first_layer(job):
-    """Nine 25 mm squares, one layer each. Each is printed at the print's
+    """Seventeen 12 x 25 mm tiles, one layer each. Each is printed at the print's
     own Z offset (the saved one, as PRINT_START applied it: recorded with
     _KILN_EDGE_Z RECORD=1 before the first) plus its delta, set with
     SET_GCODE_OFFSET Z= MOVE=0 through _KILN_EDGE_Z (in a print, Kiln
@@ -669,10 +680,10 @@ def first_layer(job):
     width = line_width(job.nozzle)
     height = layer_height(job.nozzle)
     deltas, clamped = z_deltas(height)
-    tile, gap = 25.0, 8.0
-    cols = 3
+    wide, tile, gap = 12.0, 25.0, 8.0
+    cols = 6
     rows = int(math.ceil(len(deltas) / float(cols)))
-    total_w = cols * tile + (cols - 1) * gap
+    total_w = cols * wide + (cols - 1) * gap
     total_h = rows * tile + (rows - 1) * gap
     ox, oy = BED / 2 - total_w / 2, BED / 2 - total_h / 2
     speed = capped_speed(job, width, height, 30.0)
@@ -680,18 +691,19 @@ def first_layer(job):
     for i, d in enumerate(deltas):
         r, c = divmod(i, cols)
         # tile 1 front left, numbered left to right, front to back
-        tiles.append({"n": i + 1, "value": d, "x": round(ox + c * (tile + gap), 2),
-                      "y": round(oy + r * (tile + gap), 2), "size": tile})
+        tiles.append({"n": i + 1, "value": d, "x": round(ox + c * (wide + gap), 2),
+                      "y": round(oy + r * (tile + gap), 2), "size": tile,
+                      "width": wide})
     w = Writer(job, "first_layer", 1)
     w.new_layer(height)
     w.add("_KILN_EDGE_Z RECORD=1")
     for t in tiles:
         x0, y0 = t["x"], t["y"]
-        x1, y1 = x0 + tile, y0 + tile
-        w.add("; tile %d: Z offset %+.3f mm" % (t["n"], t["value"]))
-        w.add('RESPOND MSG="Kiln Edge first layer: tile %d of %d, Z offset %+.3f mm"'
+        x1, y1 = x0 + wide, y0 + tile
+        w.add("; tile %d: Z offset %+.4f mm" % (t["n"], t["value"]))
+        w.add('RESPOND MSG="Kiln Edge first layer: tile %d of %d, Z offset %+.4f mm"'
               % (t["n"], len(tiles), t["value"]))
-        w.add("_KILN_EDGE_Z DELTA=%.3f" % t["value"])
+        w.add("_KILN_EDGE_Z DELTA=%.4f" % t["value"])
         # a far travel (tiles are 8 mm apart): up, across, down to the
         # layer; its Z moves are the ones that apply the new offset
         w.travel(x0, y0)

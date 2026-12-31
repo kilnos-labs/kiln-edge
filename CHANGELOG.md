@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.1
+
+From goldfinv's feedback again. Thank you!
+
+- **First layer test: Z offset steps half as big.** Seventeen tiles, 0.0125 mm
+  apart, instead of nine squares 0.025 mm apart. The range is the same.
+- **Temperature test: the material's own range.** PLA prints 190 to 230 °C and
+  PETG 220 to 260 °C, also when a temperature is saved for the filament
+  already. Before, the tower was then centred on that one, so PLA saved at
+  220 °C got 200 to 240 °C. A saved temperature outside the range still moves
+  the tower there.
+- **More filaments with their own temperatures.** PVA, BVOH, wood, PHA, PP,
+  PEBA, PET-CF, PC-CF, PC-ABS and the fibre-filled nylons had one general range of
+  230 to 270 °C, or that of a filament they only resemble. That was too hot
+  for PVA and wood, which can burn and clog the nozzle, and too cold for
+  PET-CF and PA6-CF. The page warns about filaments that need special care.
+- **Ready for beds of another size.** The tests print in the middle of the
+  printer's own bed, also where that middle is X0 Y0 (deltas, the Adventurer
+  5M). Before, they were placed for the AD5X's bed. The bed stays 5 °C under the
+  printer's own limit. Kiln Edge still needs the IFS or Happy Hare.
+
 ## 0.4.0
 
 All four from goldfinv's feedback. Thank you!

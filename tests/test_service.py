@@ -2,9 +2,12 @@
 """The page's API as the component calls it: slots read from the IFS
 status, the page's state, a test print made for a slot, and the variables
 sent to _KILN_EDGE_APPLY."""
+import math
+import re
 import unittest
 
 import kedge  # noqa: F401
+from kiln_edge_lib import gcode
 from kiln_edge_lib import service as sv
 from kiln_edge_lib import store
 
@@ -326,6 +329,61 @@ class Apply(unittest.TestCase):
     def test_printing(self):
         self.assertFalse(sv.is_printing(STATUS))
         self.assertTrue(sv.is_printing({"print_stats": {"state": "paused"}}))
+
+
+class Beds(unittest.TestCase):
+    """Every printer's bed (bed_mesh, limits as Kiln OS's configs have them)."""
+    BEDS = {
+        "ad5x": (dict(mesh_min=[0, 0], mesh_max=[215, 215]), "corexy", -20, 130, (107.5, 107.5)),
+        "creator5": (dict(mesh_min=[0, 0], mesh_max=[242, 250]), "corexy", -5, 120, (121, 125)),
+        "neptune4max": (dict(mesh_min="10,21", mesh_max="397,404"), "cartesian", -2, 120, (203.5, 212.5)),
+        "snapmakeru1": (dict(mesh_min=[3, 3], mesh_max=[267, 267]), "corexy", 0, 100, (135, 135)),
+        "ad5m": (dict(mesh_min=[-105, -105], mesh_max=[105, 105]), "corexy", -125, 130, (0, 0)),
+        "flsunt1": (dict(mesh_radius=125, mesh_origin=[0, 0]), "delta", None, 130, (0, 0)),
+        "flsunv400": (dict(mesh_radius=148.0), "delta", None, 120, (0, 0)),
+    }
+
+    def cfg(self, name):
+        mesh, kin, xmin, bed, _ = self.BEDS[name]
+        c = {"bed_mesh": mesh, "printer": {"kinematics": kin}, "heater_bed": {"max_temp": bed}}
+        if xmin is not None:
+            c["stepper_x"] = {"position_min": xmin}
+        return c
+
+    def test_centre(self):
+        for name, row in self.BEDS.items():
+            self.assertEqual(sv.bed_centre(self.cfg(name)), row[4], name)
+        # no mesh, or one over a part of the bed
+        self.assertEqual(sv.bed_centre({}), (110, 110))
+        self.assertEqual(sv.bed_centre({"bed_mesh": {"mesh_min": [100, 100],
+                                                          "mesh_max": [210, 210]}}), (110, 110))
+        self.assertEqual(sv.bed_centre({"stepper_x": {"position_min": -125}}), (0, 0))
+        self.assertEqual(sv.bed_centre({"printer": {"kinematics": "delta"}}), (0, 0))
+
+    def test_every_test_stays_on_every_bed(self):
+        for name, row in self.BEDS.items():
+            cx, cy = sv.bed_centre(self.cfg(name))
+            for test in gcode.GENERATORS:
+                for mat in ("PLA", "ABS", "TPU"):
+                    job = gcode.Job(1, mat, centre=(cx, cy), bed_max=row[3])
+                    text, _ = gcode.make(test, job)
+                    pts = [(float(a), float(b)) for a, b in
+                           re.findall(r"^G1 X(\S+) Y(\S+) ", text, re.M)]
+                    self.assertTrue(pts)
+                    for x, y in pts:
+                        if "mesh_radius" in row[0]:
+                            self.assertLess(math.hypot(x, y), row[0]["mesh_radius"], (name, test))
+                        else:
+                            self.assertLess(max(abs(x - cx), abs(y - cy)), 100, (name, test))
+                    self.assertLessEqual(job.bed, row[3] - 5, (name, mat))
+                    self.assertIn("PRINT_START BED=%d " % job.bed, text)
+
+    def test_moved_only(self):
+        # another bed changes where a test prints, not what
+        a = gcode.make("flow", gcode.Job(1, "PLA"))[0]
+        b = gcode.make("flow", gcode.Job(1, "PLA", centre=(0, 0)))[0]
+        self.assertEqual(re.findall(r" E\S+", a), re.findall(r" E\S+", b))
+        self.assertNotEqual(a, b)
 
 
 if __name__ == "__main__":

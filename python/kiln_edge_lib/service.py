@@ -217,6 +217,38 @@ def _num(v, cast=float):
         return 0
 
 
+def _pair(v):
+    """A config value of two numbers, as Klipper reports it; None if not."""
+    if isinstance(v, str):
+        v = v.split(",")
+    try:
+        x, y = (float(i) for i in v)
+        return x, y
+    except (TypeError, ValueError):
+        return None
+
+
+MESH_HALF = 90.0    # mm: a smaller mesh is somebody's choice, not the bed
+
+
+def bed_centre(cfg):
+    """The middle of the printer's bed (X, Y): of its bed mesh, when that
+    covers the bed; else 0, 0 on a printer that counts from the middle
+    (a delta, the Adventurer 5M), and the AD5X's 110, 110."""
+    cfg = cfg or {}
+    mesh = cfg.get("bed_mesh") or {}
+    if _num(mesh.get("mesh_radius"), float) >= MESH_HALF:
+        return _pair(mesh.get("mesh_origin")) or (0.0, 0.0)
+    lo, hi = _pair(mesh.get("mesh_min")), _pair(mesh.get("mesh_max"))
+    if lo and hi and min(hi[0] - lo[0], hi[1] - lo[1]) >= 2 * MESH_HALF:
+        return (lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0
+    kin = str((cfg.get("printer") or {}).get("kinematics") or "")
+    x = cfg.get("stepper_x") or {}
+    if "delta" in kin or _num(x.get("position_min"), float) < -MESH_HALF:
+        return 0.0, 0.0
+    return gcode.BED / 2, gcode.BED / 2
+
+
 def slots(status):
     """The four slots as the page and the store use them:
     {1: {n, material, color, temp, bed_temp, vendor, name, filament_id,
@@ -424,6 +456,7 @@ def state(status, cfg, records, z_record=None, retraction_on=False):
         exact = bool(key) and not key.startswith("type:")
         out_slots.append(dict(s, family=fam, filament=filament_state(status, n),
                               family_title=materials.FAMILIES[fam]["title"] if fam else "",
+                              note=materials.note(s["material"]) if s["material"] else "",
                               saved=vals, saved_key=key, saved_exact=exact,
                               save_key=(store.save_key(s) if s["material"] else None)))
     return {
@@ -485,7 +518,8 @@ def make_test(status, cfg, body, retraction_on=False):
                     max_velocity=_num(pr.get("max_velocity"), float) or 600.0,
                     title=title, engine=engine(status) or "ifs",
                     firmware_retraction=retraction_state(status, cfg, retraction_on)["on"],
-                    strand=on_strand(status, n))
+                    strand=on_strand(status, n), centre=bed_centre(cfg),
+                    bed_max=_num(((cfg or {}).get("heater_bed") or {}).get("max_temp"), float))
     kw = {}
     if body.get("centre") is not None and test in ("flow", "temperature", "retraction"):
         kw["centre"] = _finite(body["centre"])

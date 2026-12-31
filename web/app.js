@@ -49,7 +49,7 @@
              retraction: 'retract', max_flow: 'max_flow'};
   function fmt(test, v) {
     if (v == null) return '–';
-    if (test === 'first_layer') return (v > 0 ? '+' : '') + Number(v).toFixed(3) + ' mm';
+    if (test === 'first_layer') return (v > 0 ? '+' : '') + Number(v).toFixed(4).replace(/0$/, '') + ' mm';
     if (test === 'pressure_advance') return Number(v).toFixed(3);
     if (test === 'flow') return Number(v).toFixed(1) + UNIT.flow;
     return Number(v) + UNIT[test];
@@ -206,7 +206,7 @@
     renderSlots();
     var fam = S.state.families[s.family];
     $('family-note').innerHTML = '<b>' + esc(s.material) + '</b> tunes like ' + esc(fam.title) +
-      '.' + (fam.note ? ' ' + esc(fam.note) : '');
+      '.' + (s.note ? ' ' + esc(s.note) : '');
     $('express-list').textContent = fam.express.map(title).join(', ');
     $('full-list').textContent = S.state.tests.map(function (t) { return t.title; }).join(', ');
     show('step-mode', true); show('step-test', false); show('step-save', false);
@@ -364,16 +364,17 @@
       // the strip that joins their ends
       if (l.edge) out += '<rect x="259" y="8" width="6" height="' + (h - 16) + '" class="edge"/>';
     } else if (l.kind === 'tiles') {
-      var cols = l.cols, rows = Math.ceil(l.items.length / cols), sz = 86, gap = 14;
-      h = rows * (sz + gap) + 10;
+      var cols = l.cols, rows = Math.ceil(l.items.length / cols), sz = 86, gap = cols > 3 ? 6 : 14,
+        wd = (300 - cols * gap) / cols;
+      h = rows * (sz + gap) + 18 - gap;
       for (i = 0; i < l.items.length; i++) {
         var tl = l.items[i], r = Math.floor(i / cols), c = i % cols;
-        var x = 20 + c * (sz + gap), yy = h - (r + 1) * (sz + gap);
-        out += '<g class="pk" data-v="' + tl.value + '"><rect x="' + x + '" y="' + yy + '" width="' + sz +
+        var x = 20 + c * (wd + gap), yy = (rows - 1 - r) * (sz + gap) + 4;
+        out += '<g class="pk" data-v="' + tl.value + '"><rect x="' + x + '" y="' + yy + '" width="' + wd +
           '" height="' + sz + '" rx="4" class="tile"/>' +
-          '<text x="' + (x + sz / 2) + '" y="' + (yy + sz / 2) + '" font-size="15" text-anchor="middle" class="ontile">' + tl.n + '</text>' +
-          '<text x="' + (x + sz / 2) + '" y="' + (yy + sz / 2 + 18) + '" font-size="11" text-anchor="middle" class="ontile">' +
-          fmt(t, tl.value) + '</text></g>';
+          '<text x="' + (x + wd / 2) + '" y="' + (yy + sz / 2) + '" font-size="15" text-anchor="middle" class="ontile">' + tl.n + '</text>' +
+          '<text x="' + (x + wd / 2) + '" y="' + (yy + sz / 2 + 18) + '" font-size="' + (cols > 3 ? 10 : 11) + '" text-anchor="middle" class="ontile">' +
+          (cols > 3 ? fmt(t, tl.value).replace(' mm', '') : fmt(t, tl.value)) + '</text></g>';
       }
       out += '<text x="20" y="' + (h - 1) + '" font-size="9" class="muted">front</text>';
     } else {

@@ -140,6 +140,15 @@ class Temperatures(unittest.TestCase):
         vals = [it["value"] for it in layout["items"]]
         self.assertEqual((vals[0], vals[-1]), (240, 200))
 
+    def test_tower_keeps_the_sweep_with_a_saved_temp(self):
+        def ends(mat, temp):
+            items = g.temperature(g.Job(1, mat, values={"temp": temp}))[1]["items"]
+            return items[0]["value"], items[-1]["value"]
+        self.assertEqual(ends("PLA", 220), (230, 190))
+        self.assertEqual(ends("PLA", 190), (230, 190))
+        self.assertEqual(ends("PETG", 235), (260, 220))
+        self.assertEqual(ends("PLA", 240), (260, 220))   # outside: moved there
+
     def test_slot_temp_and_tuned_temp(self):
         self.assertEqual(g.Job(1, "PLA", temp=205).temp, 205)
         self.assertEqual(g.Job(1, "PLA", temp=205, values={"temp": 215}).temp, 215)
@@ -545,20 +554,22 @@ class FirstLayer(unittest.TestCase):
                 cur[1].append(ln)
         return out
 
-    def test_nine_tiles_furthest_first(self):
+    def test_tiles_furthest_first(self):
         text, lay = g.first_layer(g.Job(1, "PLA"))
         vals = [t["value"] for t in lay["items"]]
-        self.assertEqual(vals, [0.125, 0.1, 0.075, 0.05, 0.025, 0.0, -0.025, -0.05, -0.075])
+        self.assertEqual(len(vals), 17)
+        self.assertEqual((vals[0], vals[10], vals[-1]), (0.125, 0.0, -0.075))
+        self.assertTrue(all(abs(a - b - 0.0125) < 1e-9 for a, b in zip(vals, vals[1:])))
         self.assertEqual([d for d, _ in self.tiles(text)], vals)
         self.assertTrue(all(lines for _, lines in self.tiles(text)))
         self.assertEqual(lay["kind"], "tiles")
         self.assertIsNone(lay["clamped"])
         self.assertEqual(lay["layer_height"], 0.2)
         # tile 1 front left, numbered left to right, front to back
-        first, second, fourth = lay["items"][0], lay["items"][1], lay["items"][3]
+        first, second, back = lay["items"][0], lay["items"][1], lay["items"][6]
         self.assertLess(first["x"], second["x"])
         self.assertEqual(first["y"], second["y"])
-        self.assertLess(first["y"], fourth["y"])
+        self.assertLess(first["y"], back["y"])
 
     def test_one_layer_at_the_offset(self):
         text, _ = g.first_layer(g.Job(1, "PLA"))
@@ -591,19 +602,19 @@ class FirstLayer(unittest.TestCase):
                                  ["G1 E", "G1 Z", "G1 X", "G1 Z"], after)
                 self.assertEqual(after[1], "G1 Z0.600 F600")
                 self.assertEqual(after[3], "G1 Z0.200 F600")
-        self.assertEqual(n, 9)
+        self.assertEqual(n, 17)
 
     def test_clamped_for_thin_layers(self):
         # 0.25 mm nozzle: 0.125 mm layer, never closer than 0.05 mm
         text, lay = g.first_layer(g.Job(1, "PLA", nozzle=0.25))
         vals = [t["value"] for t in lay["items"]]
-        self.assertEqual(vals, [0.125, 0.1, 0.075, 0.05, 0.025, 0.0, -0.025, -0.05])
+        self.assertEqual((len(vals), vals[0], vals[-2], vals[-1]), (15, 0.125, -0.0375, -0.05))
         self.assertEqual(lay["clamped"], -0.05)
         self.assertIn("-0.050 mm", lay["note"])
         self.assertIn("40 %", lay["note"])
         # 0.2 mm nozzle: 0.1 mm layer, -0.04 mm
         _, lay = g.first_layer(g.Job(1, "PLA", nozzle=0.2))
-        self.assertEqual([t["value"] for t in lay["items"]][-2:], [-0.025, -0.04])
+        self.assertEqual([t["value"] for t in lay["items"]][-2:], [-0.025, -0.04])   # -0.0375 gave way
         for noz in NOZZLES:
             _, lay = g.first_layer(g.Job(1, "PLA", nozzle=noz))
             h = g.layer_height(noz)
@@ -627,9 +638,41 @@ class Families(unittest.TestCase):
                  "PLA Matte": "SPECIAL_PLA", "PLA-CF": "SPECIAL_PLA", "PETG": "PETG",
                  "PETG-CF": "PETG", "PCTG": "PETG", "ABS": "ABS", "ASA": "ABS", "PC": "ABS",
                  "TPU": "TPU", "TPU 95A": "TPU", "TPE": "TPU", "PA-CF": "OTHER",
-                 "Nylon": "OTHER", "PVA": "OTHER", "": "PLA", None: "PLA"}
+                 "Nylon": "OTHER", "PVA": "OTHER", "": "PLA", None: "PLA",
+                 "PEBA": "TPU", "PET-CF": "OTHER", "Wood": "SPECIAL_PLA", "PHA": "SPECIAL_PLA",
+                 "PP": "OTHER", "PPA-CF": "OTHER", "PC-CF": "ABS"}
         for t, fam in cases.items():
             self.assertEqual(m.family(t), fam, t)
+
+    def test_type_temps(self):
+        def ends(t, top=360.0):
+            v = m.temp_range(t, top)
+            return v[-1], v[0]
+        for t, want in {"PVA": (190, 220), "BVOH": (190, 220), "Wood": (190, 220),
+                        "PLA Wood": (190, 220), "PHA": (185, 210), "PP": (210, 250),
+                        "PEBA": (220, 250), "PET-CF": (260, 300), "PET CF": (260, 300),
+                        "PA6-CF": (270, 300), "PAHT-CF": (260, 290), "PC-ABS": (240, 280),
+                        "PETG-CF": (225, 265), "PA-CF": (250, 290)}.items():
+            self.assertEqual(ends(t), want, t)
+        # a hot end that stops at 300: never above 290
+        self.assertEqual(ends("PA6-CF", 300.0), (270, 290))
+        readme = open(os.path.join(os.path.dirname(os.path.dirname(
+            os.path.abspath(__file__))), "README.md"), encoding="utf-8").read()
+        for t, (default, lo, hi) in m.TYPE_TEMPS.items():
+            self.assertTrue(lo <= default <= hi and lo % 5 == 0 and hi % 5 == 0, t)
+            self.assertIn("%d-%d °C" % (lo, hi), readme, t)
+        # every tower prints on a hot end that stops at 300, all bands different
+        for t in m.TYPE_TEMPS:
+            self.assertGreaterEqual(len(m.temp_range(t)), 5, t)
+            g.temperature(g.Job(1, t))
+        self.assertEqual(ends("PPS", 300.0), (270, 290))
+
+    def test_notes(self):
+        self.assertIn("burns", m.note("PVA"))
+        self.assertIn("clogs", m.note("PLA Wood"))
+        self.assertIn("300 °C", m.note("PPS-CF"))
+        self.assertEqual(m.note("PLA"), "")
+        self.assertEqual(m.note("PETG"), m.FAMILIES["PETG"]["note"])
 
     def test_express_picks(self):
         self.assertEqual(m.plan("PLA", "express"), ["pressure_advance", "flow"])

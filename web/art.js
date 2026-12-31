@@ -186,19 +186,19 @@
 
   // ---------- first layer (Z offset) ----------
   function zPrint() {
-    // nine squares appear one after the other, tile 1 front left, each a
+    // the tiles appear one after the other, tile 1 front left, each a
     // little closer to the bed
     var b = '<rect x="0" y="0" width="300" height="150" rx="8" fill="' + C.bed + '"/>';
-    for (var i = 0; i < 9; i++) {
-      var r = Math.floor(i / 3), c = i % 3;
-      var x = 90 + c * 42, y = 98 - r * 42;
-      b += '<rect class="grow" style="animation-delay:' + (i * 0.35).toFixed(2) + 's" x="' + x +
-        '" y="' + y + '" width="36" height="36" rx="2" fill="' + C.fil + '" opacity="' +
-        (0.5 + i * 0.05).toFixed(2) + '"/>';
-      b += label(x + 18, y + 22, String(i + 1), '#1f232b');
+    for (var i = 0; i < 17; i++) {
+      var r = Math.floor(i / 6), c = i % 6;
+      var x = 88 + c * 21, y = 98 - r * 42;
+      b += '<rect class="grow" style="animation-delay:' + (i * 0.19).toFixed(2) + 's" x="' + x +
+        '" y="' + y + '" width="16" height="36" rx="2" fill="' + C.fil + '" opacity="' +
+        (0.5 + i * 0.027).toFixed(2) + '"/>';
+      b += label(x + 8, y + 22, String(i + 1), '#1f232b');
     }
-    b += '<path d="M90,140 h10" stroke="' + C.fil + '" stroke-width="3"/>';
-    b += label(48, 120, '1: furthest', C.muted) + label(252, 36, '9: closest', C.muted);
+    b += '<path d="M88,140 h8" stroke="' + C.fil + '" stroke-width="3"/>';
+    b += label(44, 120, '1: furthest', C.muted) + label(256, 36, '17: closest', C.muted);
     b += label(150, 147, 'front', C.muted);
     return svg(300, 150, b, 'anim');
   }
@@ -244,7 +244,7 @@
 
   window.EdgeArt = {
     first_layer: {print: zPrint, look: zExamples,
-                  how: 'Nine squares of one layer, each at a different Z offset: tile 1 (front left, a short line in front of it) furthest from the bed, tile 9 closest. Run a finger over them when cool. Pick the one where the lines are flat and joined with no gaps, and the surface is smooth without ridges, rough patches or see-through thin spots. Between two, take the further one.'},
+                  how: 'Seventeen tiles of one layer, each at a different Z offset: tile 1 (front left, a short line in front of it) furthest from the bed, the last one closest. Run a finger over them when cool. Pick the one where the lines are flat and joined with no gaps, and the surface is smooth without ridges, rough patches or see-through thin spots. Between two, take the further one.'},
     temperature: {print: tempPrint,
                   look: tempExamples,
                   how: 'Hottest at the bottom. Compare the bands in three places: the lip that leans out on the left (its underside smooth, its corners not curled up), the gap in the middle (no strings), and the small bridge on the right (straight, no threads hanging down). Too cold shows as dull, rough walls and layers that split when you bend the tower. Of the bands that look clean, take the hotter one: its layers hold better.'},

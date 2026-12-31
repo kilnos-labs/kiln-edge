@@ -68,7 +68,7 @@ test, or one of an empty slot, isn't started.
 
 | Test | What it prints | What you pick |
 | --- | --- | --- |
-| First layer (Z offset) | Nine 25 mm squares of one layer, each at a different Z offset: from 0.125 mm further from the bed than the saved offset (tile 1, front left, a short line in front of it) to 0.075 mm closer (tile 9), furthest first | The flattest, smoothest square with the lines joined: no gaps, no ridges or rough, see-through spots; between two, the further one |
+| First layer (Z offset) | Seventeen tiles of one layer (12 x 25 mm), 0.0125 mm apart, each at a different Z offset: from 0.125 mm further from the bed than the saved offset (tile 1, front left, a short line in front of it) to 0.075 mm closer (tile 17), furthest first | The flattest, smoothest tile with the lines joined: no gaps, no ridges or rough, see-through spots; between two, the further one |
 | Temperature | A tower, 5 °C cooler every 5 mm band, hottest at the bottom. Each band has a lip leaning out on the left, a 20 mm gap, and a 12 mm bridge between two posts on the right; band 5 stands out on the narrow post | The hottest band with a smooth lip, no strings in the gap, a straight bridge, and layers that hold |
 | Pressure advance | Lines that go slow, fast, slow, each with a higher value, in a frame; every fifth line has a mark, a 2 mm strip on the right joins them all | The line that stays the same width all along (then lift the strip: it all comes off in one piece) |
 | Flow | Nine small squares, about 1 mm tall, each with a little more filament (90-110 %, then a finer pass of 0.5 % steps around your pick) | The smoothest top: no gaps, no ridges |
@@ -186,10 +186,24 @@ tuned as "Nylon, carbon fibre or other".
 | TPU or other flexible | Max volumetric speed, flow, retraction | 200-240 °C | 0-0.1 | 0-1.2 mm | 2-12 mm³/s |
 | Nylon, carbon fibre or other | Pressure advance, flow | 230-270 °C | 0-0.1 | 0.4-2.4 mm | 6-20 mm³/s |
 
-- ASA, PC, nylon (PA), PA-CF, PETG-CF and PLA-CF have their own
-  temperature sweeps inside their family (for example PC 250-290 °C).
-- When the slot names a temperature, the temperature tower is centred on
-  it. The tower always stays 10 °C under the hot end's `max_temp`.
+- These types have their own temperature sweep inside their family, taken
+  from the makers' data sheets and guides. The spool's label comes first.
+
+  | Type | Sweep | Type | Sweep |
+  | --- | --- | --- | --- |
+  | PLA-CF | 195-235 °C | PA, nylon | 240-280 °C |
+  | Wood, PLA wood | 190-220 °C | PA-CF, PA-GF | 250-290 °C |
+  | PHA | 185-210 °C | PA12-CF, PAHT-CF | 260-290 °C |
+  | PVA, BVOH | 190-220 °C | PA6-CF, PA6-GF | 270-300 °C |
+  | PP | 210-250 °C | PET-CF | 260-300 °C |
+  | PEBA | 220-250 °C | ASA | 235-275 °C |
+  | PETG-CF | 225-265 °C | PC-ABS | 240-280 °C |
+  | PC | 250-290 °C | PC-CF | 255-295 °C |
+  | PPA, PPA-CF | 280-320 °C | PPS, PPS-CF | 300-340 °C |
+
+- The temperature tower uses this sweep. Only when the
+  temperature saved for the filament is outside it, the tower is centred on
+  that one. It always stays 10 °C under the hot end's `max_temp`.
 - ABS, ASA and PC: close the door or use an enclosure and let the bed heat
   fully, or the tests can lift and warp.
 - TPU: everything prints slowly; express finds the melt limit first.

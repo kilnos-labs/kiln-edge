@@ -75,7 +75,8 @@ WEB = {"ui": ("index.html", "text/html; charset=utf-8"),
        "app.js": ("app.js", "application/javascript; charset=utf-8"),
        "art.js": ("art.js", "application/javascript; charset=utf-8"),
        "style.css": ("style.css", "text/css; charset=utf-8")}
-CFG_KEYS = ("extruder", "printer", "heater_bed", "firmware_retraction", "ifs")
+CFG_KEYS = ("extruder", "printer", "heater_bed", "firmware_retraction", "ifs",
+            "bed_mesh", "stepper_x")
 HELIX_NS, HELIX_KEY = "helix-screen", "pressure_advance"
 WEBSLICER_NS, WEBSLICER_KEY = "webslicer", "tune"
 IDLE = ("standby", "complete", "cancelled", "error")
