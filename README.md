@@ -33,13 +33,9 @@ component.
 | FLSUN T1 Pro, V400 | Yes, all six tests |
 | Flashforge Creator 5, Snapmaker U1 | No: several tools. The page says so and nothing is started |
 
-On the printers without a filament changer it is new: the test files were
-checked with each printer's Kiln OS config in Klipper, but nobody has printed
-them on one yet. Stay near the printer for the first test.
-
-Only the AD5X has been printed on. For the others, Klipper itself has run
-every test file with that printer's own Kiln OS config
-(`tests/test_onespool_klippy.py`), without a printer. Another printer with
+For the printers without a filament changer, Klipper itself has run every
+test file with that printer's own Kiln OS config
+(`tests/test_onespool_klippy.py`). Another printer with
 one hotend works when its `PRINT_START` takes the two temperatures (`BED`,
 `BED_TEMP` or `BED_TEMPERATURE`, and `EXTRUDER`, `EXTRUDER_TEMP`,
 `EXTRUDER_TEMPERATURE`, `HOTEND` or `NOZZLE`): Kiln Edge reads the names

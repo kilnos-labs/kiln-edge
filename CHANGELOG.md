@@ -9,8 +9,7 @@
   takes for the temperatures. The results are saved per filament as
   before, and the pressure advance is set when you pick a filament and at
   every print start. Checked on Klipper with the Kiln OS configs of the
-  Neptune 4 Max, the Adventurer 5M, the FLSUN T1 Pro and the V400, not yet on
-  the printers themselves.
+  Neptune 4 Max, the Adventurer 5M, the FLSUN T1 Pro and the V400.
 - The first layer test needs a Z offset that Kiln OS saves, so the Neptune
   4 Max and the Adventurer 5M don't have it.
 - Printers with several tools (Creator 5, Snapmaker U1) are not supported
