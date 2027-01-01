@@ -364,6 +364,20 @@ def bed_centre(cfg):
     return gcode.BED / 2, gcode.BED / 2
 
 
+MESH_EDGE = 5.0     # mm past the bed mesh still count as bed (as Taglet)
+
+
+def bed_radius(cfg):
+    """The radius of a delta's round bed: its print_radius, and no more than
+    MESH_EDGE past the mesh; 0 when the bed isn't round."""
+    pr = (cfg or {}).get("printer") or {}
+    if "delta" not in str(pr.get("kinematics") or ""):
+        return 0.0
+    r = _num(pr.get("print_radius"), float) or _num(pr.get("delta_radius"), float)
+    mesh = _num(((cfg or {}).get("bed_mesh") or {}).get("mesh_radius"), float)
+    return min(r, mesh + MESH_EDGE) if r and mesh >= MESH_HALF else r
+
+
 def slots(status):
     """The four slots as the page and the store use them:
     {1: {n, material, color, temp, bed_temp, vendor, name, filament_id,
@@ -654,6 +668,7 @@ def make_test(status, cfg, body, retraction_on=False):
                     title=title, engine=engine(status) or "ifs",
                     firmware_retraction=retraction_state(status, cfg, retraction_on)["on"],
                     strand=on_strand(status, n), centre=bed_centre(cfg),
+                    radius=bed_radius(cfg),
                     bed_max=_num(((cfg or {}).get("heater_bed") or {}).get("max_temp"), float),
                     start=(start_names(cfg) if one else None) or ("BED", "EXTRUDER"))
     kw = {}

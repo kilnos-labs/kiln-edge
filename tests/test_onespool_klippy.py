@@ -4,7 +4,7 @@ with each printer's own Kiln OS config (tests/kprinters.py: the Neptune 4
 Max, the Adventurer 5M, the FLSUN T1 and V400): Kiln Edge reads the names
 that printer's PRINT_START takes from Klipper, makes the tests, and Klipper
 runs each whole file: the start heats to the test's own temperatures, every
-move is one the printer can do, no command is unknown, and at the end the
+move is one the printer can do, on the plate and above it, no command is unknown, and at the end the
 picked filament's pressure advance (and, on the FLSUNs, the saved Z offset)
 is back. The multi-tool printers' configs are only read: refused.
 
@@ -67,7 +67,9 @@ class OneSpool(unittest.TestCase):
             return log
         return run
 
-    def printer(self, printer, first_layer):
+    def printer(self, printer, first_layer, plate):
+        """plate: the half of a square one's side and its centre, or the
+        radius of a round one (centre 0, 0)."""
         run = self.klipper(printer)
         dump = json.loads(re.search(r"EDGE_DUMP (\{.*\})", run("EDGE_DUMP\n")).group(1))
         cfg = dump["cfg"]
@@ -88,7 +90,11 @@ class OneSpool(unittest.TestCase):
                 self.assertNotRegex(text, r"(?m)^\s*(IFS_|MMU_|T\d)")
                 start = 'PRINT_START BED=75 EXTRUDER=%d MATERIAL="PETG"\n' % lay["temp"]
                 self.assertEqual(text.count(start), 1)
-                text = text.replace(start, start + "EDGE_MARK N=start\n")
+                # (the mesh goes: there is no bed here, the probe found one
+                # at the lowest Z)
+                text = text.replace(start, start + "EDGE_MARK N=start\nBED_MESH_CLEAR\n"
+                                    "EDGE_TRACE ON=1\n")
+                text = text.replace("\nPRINT_END\n", "\nEDGE_TRACE ON=0\nPRINT_END\n")
                 log = run(text + "EDGE_MARK N=end\n", "SET_GCODE_VARIABLE "
                           "MACRO=_KILN_EDGE_APPLY VARIABLE=pa1 VALUE=0.05\n")
                 marks = re.findall(r"EDGE_MARK (start|end) nozzle=(\S+) bed=(\S+) pa=(\S+) "
@@ -97,18 +103,33 @@ class OneSpool(unittest.TestCase):
                 self.assertEqual(marks[0][1:3], ("%d" % lay["temp"], "75"))
                 self.assertEqual(marks[1][1:4], ("0", "0", "0.0500"))
                 self.assertAlmostEqual(float(marks[1][4]), saved, places=4)
+                t = re.search(r"EDGE_TRACE radius=(\S+) x=(\S+)\.\.(\S+) y=(\S+)\.\.(\S+) "
+                              r"z=(\S+) line_z=(\S+) speed=(\S+) accel=(\S+)", log)
+                radius, x0, x1, y0, y1, z, line_z, speed, accel = map(float, t.groups())
+                if os.environ.get("EDGE_SHOW"):
+                    print(printer, test, t.group(0))
+                if isinstance(plate, tuple):
+                    half, cx, cy = plate
+                    self.assertLess(max(cx - x0, x1 - cx, cy - y0, y1 - cy), half - 10)
+                else:
+                    self.assertLess(radius, plate - 10)
+                self.assertGreater(z, 0.05)
+                self.assertGreater(line_z, 0.05)
+                limits = cfg["printer"]
+                self.assertLessEqual(speed, limits["max_velocity"])
+                self.assertLessEqual(accel, limits["max_accel"])
 
     def test_neptune4max(self):
-        self.printer("neptune4max", False)
+        self.printer("neptune4max", False, (210, 210, 210))
 
     def test_ad5m(self):
-        self.printer("ad5m", False)
+        self.printer("ad5m", False, (110, 0, 0))
 
     def test_flsunt1(self):
-        self.printer("flsunt1", True)
+        self.printer("flsunt1", True, 130)
 
     def test_flsunv400(self):
-        self.printer("flsunv400", True)
+        self.printer("flsunv400", True, 152)
 
     def test_several_tools_refused(self):
         for printer, files in (("creator5", ("creator5.cfg", "print.cfg")),

@@ -381,6 +381,29 @@ class Beds(unittest.TestCase):
                     self.assertLessEqual(job.bed, row[3] - 5, (name, mat))
                     self.assertIn("PRINT_START BED=%d " % job.bed, text)
 
+    def test_round(self):
+        def cfg(mesh, **pr):
+            return {"bed_mesh": mesh, "printer": dict({"kinematics": "delta"}, **pr)}
+        t1 = cfg({"mesh_radius": 125}, print_radius=133.0)
+        v400 = cfg({"mesh_radius": 148.0}, print_radius=152.0)
+        self.assertEqual(sv.bed_radius(t1), 130)
+        self.assertEqual(sv.bed_radius(v400), 152)
+        self.assertEqual(sv.bed_radius(cfg({}, delta_radius=140)), 140)
+        self.assertEqual(sv.bed_radius(cfg({"mesh_radius": 50}, print_radius=133)), 133)
+        for name in ("ad5x", "ad5m", "neptune4max"):
+            self.assertEqual(sv.bed_radius(self.cfg(name)), 0, name)
+        # every test at every nozzle fits both FLSUNs, 15 mm from the edge
+        for c in (t1, v400):
+            r = sv.bed_radius(c)
+            for test in gcode.GENERATORS:
+                for nozzle in (0.25, 0.4, 0.6, 0.8):
+                    text, _ = gcode.make(test, gcode.Job(1, "PLA", nozzle, centre=(0, 0), radius=r))
+                    for x, y in re.findall(r"^G1 X(\S+) Y(\S+) ", text, re.M):
+                        self.assertLessEqual(math.hypot(float(x), float(y)), r - gcode.MARGIN + 0.01)
+        # a small delta: no print past the plate, and a reason
+        with self.assertRaisesRegex(gcode.GcodeError, "round bed"):
+            gcode.make("pressure_advance", gcode.Job(1, "PLA", centre=(0, 0), radius=80))
+
     def test_moved_only(self):
         # another bed changes where a test prints, not what
         a = gcode.make("flow", gcode.Job(1, "PLA"))[0]

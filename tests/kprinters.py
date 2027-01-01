@@ -41,6 +41,40 @@ class NoLoadCell(AD5MWeight):
 def load_config(config):
     return NoLoadCell(config)
 """
+# Where the head really goes, the Z offset included, from EDGE_TRACE ON=1 to
+# ON=0: the moves in X and Y (how far from 0, 0, and their range), the
+# lowest Z of all moves and of those that push filament out
+TRACE = """
+class EdgeTrace:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.seen = None
+        self.printer.register_event_handler("klippy:connect", self.connect)
+        self.printer.lookup_object("gcode").register_command("EDGE_TRACE", self.cmd)
+    def connect(self):
+        self.toolhead = self.printer.lookup_object("toolhead")
+        self.move, self.toolhead.move = self.toolhead.move, self.traced
+    def traced(self, pos, speed):
+        old = self.toolhead.get_position()
+        self.move(pos, speed)
+        if self.seen is not None:
+            xy = (pos[0], pos[1]) != (old[0], old[1])
+            self.seen.append((pos[0], pos[1], pos[2], xy, xy and pos[3] > old[3], speed))
+    def cmd(self, gcmd):
+        if gcmd.get_int("ON"):
+            self.seen = []
+            return
+        s, self.seen = self.seen, None
+        xy = [m for m in s if m[3]]
+        gcmd.respond_info("EDGE_TRACE radius=%.2f x=%.2f..%.2f y=%.2f..%.2f z=%.4f line_z=%.4f "
+                          "speed=%.1f accel=%.0f" % (
+            max((m[0] ** 2 + m[1] ** 2) ** .5 for m in xy), min(m[0] for m in xy),
+            max(m[0] for m in xy), min(m[1] for m in xy), max(m[1] for m in xy),
+            min(m[2] for m in s), min(m[2] for m in xy if m[4]), max(m[5] for m in s),
+            self.toolhead.max_accel))
+def load_config(config):
+    return EdgeTrace(config)
+"""
 # the bed heat soak is waited for in real time; the probe finds no bed here
 NO_SOAK = ("\n[gcode_macro PRINT_START]\nvariable_soak_per_degree: 0\n"
            "[gcode_macro _KILN_PROBE]\nvariable_enabled: False\n")
@@ -105,7 +139,7 @@ def install(tmp, printer, extra=""):
         text = f.read()
     head, mark, saved = text.partition("#*# <-")
     with open(cfg, "w", encoding="utf-8") as f:
-        f.write(head + (NO_SOAK if "flsun" in folders else "") + extra + "\n" + mark + saved)
+        f.write(head + (NO_SOAK if "flsun" in folders else "") + "\n[edge_trace]\n" + extra + "\n" + mark + saved)
     klippy = os.path.join(tmp, "klipper", "klippy")
     shutil.copytree(os.environ["KLIPPY"], klippy, ignore=shutil.ignore_patterns("__pycache__"))
     for d in ("common",) + folders:
@@ -113,6 +147,8 @@ def install(tmp, printer, extra=""):
         if os.path.isdir(src):
             shutil.copytree(src, os.path.join(klippy, "extras"), dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("__pycache__"))
+    with open(os.path.join(klippy, "extras", "edge_trace.py"), "w", encoding="utf-8") as f:
+        f.write(TRACE)
     if printer == "ad5m":
         with open(os.path.join(klippy, "extras", "ad5m_weight.py"), "a", encoding="utf-8") as f:
             f.write(NO_LOAD_CELL)

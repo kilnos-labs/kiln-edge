@@ -47,7 +47,10 @@ class Files(unittest.TestCase):
         self.assertEqual(m["version"], VERSION)
         self.assertEqual(m["requires_os"], "1.14")
         self.assertEqual(set(m), {"name", "description", "version", "author", "url",
-                                  "requires_os", "requires", "conflicts"})
+                                  "requires_os", "requires", "conflicts", "devices"})
+        # README's table: not the ones with several tools
+        self.assertEqual(m["devices"], ["flashforge,ad5x", "elegoo,neptune4max",
+                                        "flashforge,ad5m", "flsun,t1", "flsun,speeder-pad"])
 
     def test_changelog_has_version(self):
         with open(os.path.join(kedge.PLUGIN, "CHANGELOG.md")) as f:

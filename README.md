@@ -34,8 +34,8 @@ component.
 | Flashforge Creator 5, Snapmaker U1 | No: several tools. The page says so and nothing is started |
 
 For the printers without a filament changer, Klipper itself has run every
-test file with that printer's own Kiln OS config
-(`tests/test_onespool_klippy.py`). Another printer with
+test file with that printer's own Kiln OS config, every move on the plate and
+above it (`tests/test_onespool_klippy.py`). Another printer with
 one hotend works when its `PRINT_START` takes the two temperatures (`BED`,
 `BED_TEMP` or `BED_TEMPERATURE`, and `EXTRUDER`, `EXTRUDER_TEMP`,
 `EXTRUDER_TEMPERATURE`, `HOTEND` or `NOZZLE`): Kiln Edge reads the names

@@ -22,7 +22,7 @@
 # tile, a band) into the value.
 #
 # The AD5X's bed is 220 x 220 mm (X 0-220, Y 0-220 printable); every move
-# here stays inside MARGIN of its edge.
+# here stays inside MARGIN of its edge, and of a round bed's edge.
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
 
@@ -93,12 +93,14 @@ class Job:
     "one": no changer, one filament; start: what that printer's PRINT_START
     calls the bed's and the nozzle's temperature;
     firmware_retraction: the retraction test uses G10/G11; strand: the
-    slot is in the nozzle but empty at the IFS, print with what is left."""
+    slot is in the nozzle but empty at the IFS, print with what is left;
+    radius: of a round bed (0: the 220 mm square)."""
 
     def __init__(self, slot, material, nozzle=0.4, temp=0, bed=0, values=None,
                  max_temp=300.0, max_velocity=600.0, title="", engine="ifs",
                  firmware_retraction=False, strand=False,
-                 centre=(BED / 2, BED / 2), bed_max=0.0, start=("BED", "EXTRUDER")):
+                 centre=(BED / 2, BED / 2), bed_max=0.0, start=("BED", "EXTRUDER"),
+                 radius=0.0):
         if slot not in (1, 2, 3, 4):
             raise GcodeError("slot must be 1-4")
         if not 0.1 <= float(nozzle) <= 1.2:
@@ -110,6 +112,7 @@ class Job:
         self.values = dict(values or {})
         self.max_temp = float(max_temp)
         self.dx, self.dy = centre[0] - BED / 2, centre[1] - BED / 2
+        self.radius = float(radius)
         self.max_velocity = float(max_velocity)
         t = self.values.get("temp") or temp or self.prof["temp"][0]
         self.temp = self.clamp_temp(t)
@@ -186,6 +189,10 @@ class Writer:
     def check_xy(self, x, y):
         if not (MARGIN <= x <= BED - MARGIN and MARGIN <= y <= BED - MARGIN):
             raise GcodeError("move outside the bed: X%.2f Y%.2f" % (x, y))
+        r = self.job.radius
+        if r and math.hypot(x - BED / 2, y - BED / 2) > r - MARGIN:
+            raise GcodeError("This test is too big for the printer's round bed (%.0f mm across)"
+                             % (2 * r))
 
     def new_layer(self, z):
         self.layer += 1

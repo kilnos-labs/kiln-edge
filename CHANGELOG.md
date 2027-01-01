@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.5.4
+
+- **In the plugin list for the Adventurer 5M, the FLSUN T1 Pro and the
+  V400 too.** Nothing in the tests had to change for them. Klipper itself ran
+  every test file with each printer's own Kiln OS settings again, and now
+  the head's real path was followed as well: always on the plate (the round
+  one of the FLSUNs too) and above it. No test has been printed on these
+  three printers yet.
+- On a delta with a smaller round bed, a test that doesn't fit is refused
+  with the reason.
+- On the AD5X the test files are the same.
+
 ## 0.5.3
 
 - **No leftover pressure advance on slots 5 and up** (an IFS with a
