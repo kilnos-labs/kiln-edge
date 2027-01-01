@@ -324,7 +324,7 @@ class KilnEdge:
                     # a test print sets pressure advance itself, line by
                     # line: a value sent from here could land between them
                     apply_now = False
-                if apply_now and 1 <= ch <= 4:
+                if apply_now and ch >= 1:
                     if service.engine(st) == "mmu":
                         # Happy Hare shows the next gate during a tool
                         # change: the macro reads printer.mmu when it runs

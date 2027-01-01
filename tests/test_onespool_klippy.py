@@ -86,7 +86,7 @@ class OneSpool(unittest.TestCase):
                 _, text, lay = sv.make_test(status, cfg, {"slot": 1, "test": test,
                                                           "values": {"pa": 0.03}})
                 self.assertNotRegex(text, r"(?m)^\s*(IFS_|MMU_|T\d)")
-                start = "PRINT_START BED=75 EXTRUDER=%d\n" % lay["temp"]
+                start = 'PRINT_START BED=75 EXTRUDER=%d MATERIAL="PETG"\n' % lay["temp"]
                 self.assertEqual(text.count(start), 1)
                 text = text.replace(start, start + "EDGE_MARK N=start\n")
                 log = run(text + "EDGE_MARK N=end\n", "SET_GCODE_VARIABLE "

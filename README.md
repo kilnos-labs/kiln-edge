@@ -28,7 +28,7 @@ component.
 
 | Printer | Kiln Edge |
 | --- | --- |
-| Flashforge AD5X | Yes: Kiln's IFS or Happy Hare, slots 1-4 |
+| Flashforge AD5X | Yes: Kiln's IFS or Happy Hare, slots 1-4 (slots 5 and up of a splitter get the printer's own pressure advance) |
 | Elegoo Neptune 4 Max, Flashforge Adventurer 5M / 5M Pro | Yes, all but the first layer test: Kiln OS doesn't keep their Z offset the way it needs |
 | FLSUN T1 Pro, V400 | Yes, all six tests |
 | Flashforge Creator 5, Snapmaker U1 | No: several tools. The page says so and nothing is started |
@@ -85,7 +85,9 @@ The test files go to `gcodes/kiln-edge/`. Each one starts like a print from
 Kiln's own slicer profiles (`IFS_MAP_TOOL TOOL=0 SLOT=<slot>`, then
 `PRINT_START`), so the printer heats, homes, levels as set up, loads the
 slot and purges as it always does. Without a filament changer it is
-`PRINT_START` with the two temperatures only, no IFS or Happy Hare command. At the end it puts the slot's saved
+`PRINT_START` with the two temperatures, no IFS or Happy Hare command. Every
+start line also names the material (`MATERIAL=`), so Kiln OS keeps the fan
+after the print (`KILN_END_FAN`) off for ABS and the like. At the end it puts the slot's saved
 pressure advance back and runs `PRINT_END`. Nothing starts without the
 confirm on the page, and never while a print is running or paused.
 

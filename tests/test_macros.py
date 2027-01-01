@@ -39,10 +39,16 @@ class Apply(unittest.TestCase):
 
     def test_no_slot(self):
         self.assertEqual(kedge.render(self.cp, APPLY, printer(0)), [])
-        self.assertEqual(kedge.render(self.cp, APPLY, printer(2), {"CHANNEL": "9"}), [])
         p = printer(2)
         del p["ifs"]
         self.assertEqual(kedge.render(self.cp, APPLY, p), [])
+
+    def test_slot_5_and_up_uses_printer_value(self):
+        """A splitter's slots: nothing is saved for them, the last slot's
+        value must not stay."""
+        for p, params in ((printer(5), {}), (printer(2), {"CHANNEL": "16"})):
+            self.assertEqual(kedge.render(self.cp, APPLY, p, params),
+                             ["SET_PRESSURE_ADVANCE ADVANCE=0.04"])
 
 
 class Retraction(unittest.TestCase):
@@ -92,6 +98,7 @@ class Retraction(unittest.TestCase):
         # nothing saved: the configured one, never the last spool's
         self.assertEqual(self.sent(2, live=0.35, last=0.35)[0], ["SET_RETRACTION RETRACT_LENGTH=0.7000"])
         self.assertEqual(self.sent(4)[0], ["SET_RETRACTION RETRACT_LENGTH=0.0000"])
+        self.assertEqual(self.sent(5, live=0.35, last=0.35)[0], ["SET_RETRACTION RETRACT_LENGTH=0.7000"])
         self.assertEqual(self.sent(3)[0], [])       # the same: nothing
         self.assertEqual(self.sent(0)[0], [])       # no slot loaded
 
@@ -162,10 +169,13 @@ class ApplyHappyHare(unittest.TestCase):
                          ["SET_PRESSURE_ADVANCE ADVANCE=0.045"])
         self.assertEqual(kedge.render(self.cp, APPLY, self.printer(3)),
                          ["SET_PRESSURE_ADVANCE ADVANCE=0.0"])
+        # more gates than the slots Kiln Edge tunes: the printer's own
+        self.assertEqual(kedge.render(self.cp, APPLY, self.printer(5)),
+                         ["SET_PRESSURE_ADVANCE ADVANCE=0.04"])
 
     def test_not_loaded(self):
         for gate, fil in ((1, "Unloaded"), (1, "Unknown"), (-1, "Loaded"),
-                          (-2, "Loaded"), (5, "Loaded")):
+                          (-2, "Loaded")):
             self.assertEqual(kedge.render(self.cp, APPLY, self.printer(gate, fil)), [],
                              (gate, fil))
 

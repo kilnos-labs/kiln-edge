@@ -186,15 +186,16 @@ def engine(status):
 
 
 def loaded_slot(status):
-    """The slot in the nozzle, 1-4; 0 none or not known. Without a changer
-    the picked filament is slot 1."""
+    """The slot in the nozzle; 0 none or not known. Kiln Edge tunes slots
+    1-4; 5 and up (a splitter) only get the printer's own values. Without
+    a changer the picked filament is slot 1."""
     eng = engine(status)
     if eng == "ifs":
         return _num(status["ifs"].get("channel"), int)
     if eng == "mmu":
         mmu = status["mmu"]
         gate = _num(mmu.get("gate", -1), int) if mmu.get("gate") is not None else -1
-        if mmu.get("filament") == "Loaded" and 0 <= gate <= 3:
+        if mmu.get("filament") == "Loaded" and gate >= 0:
             return gate + 1
     if eng == "one" and status["single"].get("material"):
         return 1

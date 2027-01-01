@@ -344,6 +344,11 @@ class Component(unittest.TestCase):
         self.status["ifs"]["channel"] = 1
         run(cb({"ifs": {"channel": 1}}, 2.0))
         self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY CHANNEL=1"])
+        # a splitter's slot 5: the macro sets the printer's own value
+        self.kl.gcode.clear()
+        self.status["ifs"]["channel"] = 5
+        run(cb({"ifs": {"channel": 5}}, 2.5))
+        self.assertEqual(self.kl.gcode, ["_KILN_EDGE_APPLY CHANNEL=5"])
         # the filament in slot 1 changes: variables only
         self.kl.gcode.clear()
         self.status["ifs_materials"]["slots"]["1"]["type"] = "TPU"

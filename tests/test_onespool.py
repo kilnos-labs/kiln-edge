@@ -93,14 +93,14 @@ class Service(unittest.TestCase):
     def test_file(self):
         fn, text, lay = sv.make_test(one(), CFG, {"slot": 1, "test": "flow"})
         self.assertEqual(fn, "kiln-edge/petg-flow.gcode")
-        self.assertIn("\nPRINT_START BED=75 EXTRUDER=235\n", text)
+        self.assertIn('\nPRINT_START BED=75 EXTRUDER=235 MATERIAL="PETG"\n', text)
         self.assertNotRegex(text, r"IFS|MMU|TOOL=|slot 1")
         self.assertIn("_KILN_EDGE_APPLY CHANNEL=1 RESET=1\nPRINT_END\n", text)
         self.assertEqual(lay["nozzle"], 0.6)
         cfg = dict(CFG, **{"gcode_macro print_start": {
             "gcode": "{params.BED_TEMP} {params.EXTRUDER_TEMP}"}})
         _, text, _ = sv.make_test(one(cfg=cfg), cfg, {"slot": 1, "test": "flow"})
-        self.assertIn("\nPRINT_START BED_TEMP=75 EXTRUDER_TEMP=235\n", text)
+        self.assertIn('\nPRINT_START BED_TEMP=75 EXTRUDER_TEMP=235 MATERIAL="PETG"\n', text)
 
     def test_nothing_to_load_or_check(self):
         self.assertIsNone(sv.load_first(one(), 1, 235))

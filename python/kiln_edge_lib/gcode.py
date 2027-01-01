@@ -78,6 +78,12 @@ def line_spacing(width, height):
     return width - height * (1.0 - math.pi / 4.0)
 
 
+def material_word(material):
+    """The material as a macro parameter: what would end or split the
+    G-code line (quotes, # ; *) left out."""
+    return re.sub(r"[^A-Za-z0-9+._/ -]+", "", str(material)).strip()
+
+
 class Job:
     """What the test prints with. slot 1-4; material the slot's type;
     temp/bed °C (0: the family's); nozzle mm; values the results so far
@@ -149,20 +155,23 @@ class Writer:
                  % (VERSION, test, j.title,
                     "" if j.engine == "one" else "slot %d, " % j.slot, j.nozzle))
         self.add("; kiln_edge: test=%s slot=%d material=%s" % (test, j.slot, j.material))
+        # Kiln OS keeps the part fan off after the print for ABS and the like
+        # (KILN_END_FAN); a PRINT_START that doesn't read it ignores it
+        mat = ' MATERIAL="%s"' % material_word(j.material)
         if j.engine == "mmu":
             # Happy Hare: the page loaded the slot's gate before the start
             # (MMU_CHANGE_TOOL GATE=); no TOOL=, so the start loads nothing
             # and the user's tool map is left as it is
-            self.add("PRINT_START BED=%d EXTRUDER=%d" % (j.bed, j.temp))
+            self.add("PRINT_START BED=%d EXTRUDER=%d%s" % (j.bed, j.temp, mat))
         elif j.engine == "one":
-            self.add("PRINT_START %s=%d %s=%d" % (j.start[0], j.bed, j.start[1], j.temp))
+            self.add("PRINT_START %s=%d %s=%d%s" % (j.start[0], j.bed, j.start[1], j.temp, mat))
         else:
             # IFS_MAP_TOOL refuses a slot that is empty at the IFS, except
             # for the tool whose own slot it is (T2 for slot 3); that slot
             # is in the nozzle, so PRINT_START loads nothing
             tool = j.slot - 1 if j.strand else 0
             self.add("IFS_MAP_TOOL TOOL=%d SLOT=%d" % (tool, j.slot))
-            self.add("PRINT_START BED=%d EXTRUDER=%d TOOL=%d" % (j.bed, j.temp, tool))
+            self.add("PRINT_START BED=%d EXTRUDER=%d TOOL=%d%s" % (j.bed, j.temp, tool, mat))
         self.add("SET_PRINT_STATS_INFO TOTAL_LAYER=%d" % layers)
         self.add("G90")
         self.add("M83")

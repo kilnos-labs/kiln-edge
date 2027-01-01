@@ -98,7 +98,7 @@ class SpoolRunOut(unittest.TestCase):
         body = {"slot": 2, "test": "pressure_advance"}
         _, text, layout = sv.make_test(ifs(there=(1, 4)), CFG, body)
         self.assertIn("IFS_MAP_TOOL TOOL=1 SLOT=2\n", text)
-        self.assertRegex(text, r"PRINT_START BED=\d+ EXTRUDER=\d+ TOOL=1\n")
+        self.assertRegex(text, r"PRINT_START BED=\d+ EXTRUDER=\d+ TOOL=1 MATERIAL=")
         self.assertTrue(60 < layout["filament_mm"] < 300)
         for status in (ifs(), STATUS, ifs(channel=1, there=(1, 4)), ifs(there=(1, 4), head=False)):
             self.assertIn("IFS_MAP_TOOL TOOL=0 SLOT=2\n", sv.make_test(status, CFG, body)[1])
@@ -175,9 +175,12 @@ class HappyHare(unittest.TestCase):
         self.assertEqual(sv.loaded_slot(HH_STATUS), 2)
         self.assertEqual(sv.loaded_slot(self.status(gate=0)), 1)
         for gate, fil in ((1, "Unloaded"), (1, "Unknown"), (-1, "Loaded"),
-                          (-2, "Loaded"), (4, "Loaded"), (None, "Loaded")):
+                          (-2, "Loaded"), (None, "Loaded")):
             self.assertEqual(sv.loaded_slot(self.status(gate=gate, filament=fil)), 0,
                              (gate, fil))
+        # a gate past the four Kiln Edge tunes is a slot all the same: the
+        # change to it has to be seen
+        self.assertEqual(sv.loaded_slot(self.status(gate=4)), 5)
         self.assertEqual(sv.loaded_slot({}), 0)
 
     def test_slots(self):
@@ -220,7 +223,7 @@ class HappyHare(unittest.TestCase):
         self.assertNotIn("IFS_MAP_TOOL", text)
         start = [ln for ln in head if ln.startswith("PRINT_START")]
         self.assertEqual(len(start), 1)
-        self.assertTrue(start[0].endswith(" EXTRUDER=240"), start[0])
+        self.assertTrue(start[0].endswith(' EXTRUDER=240 MATERIAL="PETG"'), start[0])
         self.assertIn("_KILN_EDGE_APPLY CHANNEL=2", text)
         # Kiln's IFS: as before
         _, text, _ = sv.make_test(STATUS, CFG, {"slot": 2, "test": "flow"})

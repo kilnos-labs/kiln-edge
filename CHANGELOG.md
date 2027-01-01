@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.3
+
+- **No leftover pressure advance on slots 5 and up** (an IFS with a
+  splitter, or Happy Hare with more than four gates). Kiln Edge keeps values
+  for slots 1 to 4. After a change to a higher slot, the value of the slot
+  before stayed on; now the printer's own pressure advance is set, and its
+  own retraction length if you let Kiln Edge set that.
+- **The test prints say what they are printed with** (`MATERIAL=` on the
+  `PRINT_START` line). Kiln OS can then keep the part fan off after an ABS
+  test when you have switched on the fan after the print (`KILN_END_FAN`).
+  It matters on printers without slots, such as the Neptune 4 Max. Older
+  versions of Kiln OS ignore it.
+
 ## 0.5.2
 
 - **The OrcaSlicer profile always has the right nozzle temperature.** With

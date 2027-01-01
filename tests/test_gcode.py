@@ -84,7 +84,8 @@ class StartEnd(unittest.TestCase):
             i_start = [i for i, ln in enumerate(lines) if ln.startswith("PRINT_START ")]
             self.assertEqual(len(i_start), 1)
             self.assertLess(i_map, i_start[0])
-            self.assertRegex(lines[i_start[0]], r"^PRINT_START BED=\d+ EXTRUDER=\d+ TOOL=0$")
+            self.assertRegex(lines[i_start[0]], r"^PRINT_START BED=\d+ EXTRUDER=\d+ TOOL=0 MATERIAL=")
+            self.assertTrue(lines[i_start[0]].endswith(' MATERIAL="%s"' % (mat or "PLA")), mat)
             self.assertEqual(lines[-1], "PRINT_END")
             self.assertEqual(lines[-2], "_KILN_EDGE_APPLY CHANNEL=3 RESET=1")
             self.assertIn("M83", lines[:12])
@@ -344,13 +345,27 @@ class PressureAdvanceEdge(unittest.TestCase):
                 self.assertAlmostEqual(m[0], lay["frame"][0] + wd / 2, 2)
 
 
+class Material(unittest.TestCase):
+    def test_every_printer_gets_it(self):
+        """Kiln's fan after the print stays off for ABS: each kind of
+        printer's start line names the material."""
+        for engine in ("ifs", "mmu", "one"):
+            text, _ = g.pressure_advance(g.Job(1, "ABS-GF", engine=engine))
+            self.assertRegex(text, r'(?m)^PRINT_START .* MATERIAL="ABS-GF"$', engine)
+
+    def test_nothing_ends_the_line(self):
+        for given, sent in (("PC ABS", "PC ABS"), ('ABS"; M112 #1*', "ABS M112 1"),
+                            ("PLA\nM112", "PLAM112")):
+            self.assertEqual(g.material_word(given), sent)
+
+
 class Strand(unittest.TestCase):
     def test_own_tool(self):
         # empty at the IFS: only the slot's own tool passes IFS_MAP_TOOL
         text, _ = g.pressure_advance(g.Job(3, "PLA", strand=True))
         lines = text.splitlines()
         self.assertIn("IFS_MAP_TOOL TOOL=2 SLOT=3", lines)
-        self.assertRegex(text, r"(?m)^PRINT_START BED=60 EXTRUDER=210 TOOL=2$")
+        self.assertRegex(text, r'(?m)^PRINT_START BED=60 EXTRUDER=210 TOOL=2 MATERIAL="PLA"$')
         # Happy Hare: no map either way
         text, _ = g.pressure_advance(g.Job(3, "PLA", strand=True, engine="mmu"))
         self.assertNotIn("TOOL=", text)
